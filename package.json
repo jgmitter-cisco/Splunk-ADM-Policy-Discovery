@@ -1,5 +1,5 @@
 {
-  "name": "hypershield-splunk-adm",
+  "name": "splunk-adm-policy-discovery",
   "version": "1.2.0",
   "private": true,
   "description": "Hypershield ADM for Splunk: tests for the app's dashboard scripts. The Splunk app itself has no Node dependencies.",

@@ -87,8 +87,8 @@ The `demo/` folder starts a throwaway Splunk Enterprise in a container, installs
    ```
 2. **Start Splunk.** Read the license notes at the top of `start-splunk.sh` first: running it accepts the Splunk license and the Splunk General Terms.
    ```
-   git clone https://github.com/jgmitter-cisco/hypershield-splunk-adm.git
-   cd hypershield-splunk-adm/demo
+   git clone https://github.com/jgmitter-cisco/Splunk-ADM-Policy-Discovery.git
+   cd Splunk-ADM-Policy-Discovery/demo
    bash start-splunk.sh
    ```
    The script finds Podman on your PATH or in `/opt/podman/bin` or `/opt/homebrew/bin`, starts the Podman machine if it is stopped, writes a generated admin password to `demo/.splunk-admin-password` and waits until Splunk answers. Expect a slow first start on Apple Silicon: the `splunk/splunk` image is x86-64 only, and Podman 5.6 and later emulate it with QEMU because Rosetta is off by default. It can take 10 to 30 minutes.
