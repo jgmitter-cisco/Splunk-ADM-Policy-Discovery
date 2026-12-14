@@ -17,6 +17,8 @@
 .lg.nog { background: #1b4f72; border: 1px solid #3a9bd9; }
 .lg.netbox { background: #2d3b48; border: 1px solid #8fa3b5; }
 .lg.ip { background: #5a3a12; border: 1px solid #f0a33a; }
+.lg.proposed { background: #173e57; border: 1px dashed #7fd1ff; }
+.lg.subnet { background: #4a3214; border: 1px dashed #f0a33a; }
 .le.permit { border-color: #3fb950; } .le.logonly { border-color: #3fb950; border-top-style: dashed; }
 .le.deny { border-color: #f05a5a; } .le.none { border-color: #7d8792; border-top-style: dashed; }
 .hsadm-status { margin-left: auto; font-size: 12px; color: #9aa4af; }
@@ -30,6 +32,20 @@
 .hsadm-side .muted, .hsadm-empty { color: #8a95a1; }
 .hsadm-side .ok { color: #3fb950; } .hsadm-side .bad { color: #f05a5a; }
 .hsadm-empty { padding: 40px; text-align: center; }
+.hsadm-empty.hsadm-blocked { color: #f0b4ad; }
+.hsadm-toobig p { margin: 0 0 10px; color: #c3cbd4; }
+.hsadm-toobig .muted { color: #8a95a1; }
+.hsadm-note { flex-basis: 100%; order: 10; font-size: 12px; color: #d9b45a; }
+/* While the map search runs: a banner with what is searched, and the map or policy under it dimmed. */
+.hsadm-busy { display: flex; align-items: center; gap: 10px; margin: 0 0 10px; padding: 8px 12px; border-radius: 6px;
+  background: #13324a; border: 1px solid #1f5f8b; color: #e1e6eb; font-size: 13px; }
+.hsadm-spin { width: 14px; height: 14px; flex: 0 0 14px; box-sizing: border-box; border: 2px solid #3a9bd9; border-right-color: transparent;
+  border-radius: 50%; animation: hsadm-spin .8s linear infinite; }
+@keyframes hsadm-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .hsadm-spin { animation: none; border-right-color: #3a9bd9; } }
+.hsadm-searching .hsadm-main, .hsadm-searching .hsadm-policy { opacity: .45; transition: opacity .2s; }
+/* Inputs changed but not submitted yet. */
+.hsadm-pending { margin: 0 0 10px; padding: 7px 12px; border-radius: 6px; background: #3a2f12; border: 1px solid #7a6320; color: #f2d27a; font-size: 13px; }
 .hsadm-svg .lane { fill: #161e27; stroke: #2b3846; }
 .hsadm-svg .lane-title { fill: #8fb3d1; font-size: 13px; font-weight: 600; }
 .hsadm-svg .node { cursor: pointer; transition: opacity .15s; }
@@ -37,6 +53,9 @@
 .hsadm-svg .node.nog .node-box { fill: #1b4f72; stroke: #3a9bd9; }
 .hsadm-svg .node.netbox .node-box { fill: #2d3b48; stroke: #8fa3b5; }
 .hsadm-svg .node.ip .node-box { fill: #5a3a12; stroke: #f0a33a; }
+/* Hosts outside any NOG, grouped as the Policy tab proposes them. */
+.hsadm-svg .node.proposed .node-box { fill: #173e57; stroke: #7fd1ff; stroke-dasharray: 6 3; }
+.hsadm-svg .node.subnet .node-box { fill: #4a3214; stroke: #f0a33a; stroke-dasharray: 6 3; }
 .hsadm-svg .node.sel .node-box { stroke: #fff; stroke-width: 2.5; }
 .hsadm-svg .node-label { fill: #fff; font-size: 12.5px; font-weight: 600; }
 .hsadm-svg .node-sub { fill: #b8c4cf; font-size: 11px; }
@@ -79,7 +98,8 @@
   #hs-adm .hsadm-bar > :not(.hsadm-legend) { display: none !important; }
   #hs-adm .hsadm-legend { margin: 0 0 6px; }
   #hs-adm .hsadm-printhead { display: block; order: -1; margin: 0 0 6px; font-size: 13px; font-weight: 600; color: #fff; overflow-wrap: anywhere; }
-  #hs-adm .hsadm-side { display: none !important; }
+  #hs-adm .hsadm-side, #hs-adm .hsadm-busy, #hs-adm .hsadm-pending { display: none !important; }
+  #hs-adm .hsadm-main, #hs-adm .hsadm-policy { opacity: 1 !important; }
   #hs-adm .hsadm-canvas { max-height: none !important; overflow: visible !important; }
   /* The whole map on one page: as wide as the page, and no taller than a landscape page less the header and legend. */
   #hs-adm svg.hsadm-svg { width: 100% !important; height: auto !important; max-height: 175mm !important; }

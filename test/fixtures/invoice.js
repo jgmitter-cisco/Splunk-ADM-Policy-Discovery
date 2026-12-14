@@ -96,7 +96,7 @@
       latestIso: '2026-12-04T14:00:00.000+00:00',
       searches: [
         // VRF "blue" stands for a map search that fails.
-        { match: 'hs_adm_pairs\\("blue"\\)', failed: 'Error in \'hs_adm_pairs\' macro: test failure' },
+        { match: 'hs_adm_pairs\\("blue", ', failed: 'Error in \'hs_adm_pairs\' macro: test failure' },
         { match: 'hs_adm_pairs', fields: FIELDS, rows: rows },
         { match: 'stats count BY vrf_name', fields: ['vrf_name', 'count'], rows: [['prod', '31']] }
       ],

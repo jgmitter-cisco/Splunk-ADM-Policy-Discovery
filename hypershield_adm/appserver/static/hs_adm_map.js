@@ -1,6 +1,9 @@
 // Hypershield ADM map: tiered dependency graph per VRF, drawn as plain SVG.
 // Group and host views, per application filter, details on click, and the Policy tab (hs_adm_policy.js).
-// Data: `hs_adm_pairs` macro (IPFIX edge summary plus DPU FWPOLICY syslog, enriched with NOG/NetBox names).
+// Group view draws hosts outside any NOG as the Policy tab proposes them: one box for hosts with the same
+// dependencies, one per /24 or /64 for the others.
+// Data: `hs_adm_pairs` macro (IPFIX edge summary plus DPU FWPOLICY syslog, enriched with NOG/NetBox names), for the
+// VRF and the Source and Destination prefixes in the inputs above the map.
 require([
   'splunkjs/mvc',
   'splunkjs/mvc/searchmanager',
@@ -13,7 +16,13 @@ require([
   var ARC_BASE = 18, ARC_STEP = 14, SINK_GAP = 110;
   var SINK_ROLE = /^(world|internet|common-services|shared|dns|ntp)$/;
   var ALL = '__all__';
-  var ROW_LIMIT = 5000; // the search below ends with | head 5000
+  var ROW_LIMIT = 5000; // the Row limit input's default; the search ends with | head <row limit>
+  // The Row limit choices. Splunk's REST API returns at most 50,000 result rows ([restapi] maxresultrows).
+  var ROW_LIMITS = [5000, 10000, 25000, 50000];
+  // A view with more boxes or lines than this is not drawn until you ask. Measured in Splunk Web 10.6.2.5 in a
+  // Chromium browser on a Mac: 1,000 boxes scrolled in about 0.5 s, 2,000 in 2.3 s, 3,000 in 5.9 s, and 50,000 kept the
+  // page busy for over a minute.
+  var DRAW_MAX_BOXES = 1500, DRAW_MAX_LINES = 3000;
 
   // hs_adm_policy_core.js holds the same naming rules for the Policy tab; test/unit/core.test.js keeps them identical.
   // NOG name = <application>-<role>. A name without a known role suffix is its own application.
@@ -33,7 +42,11 @@ require([
     if (/^db/.test(role)) return 4;
     return 0;
   }
-  function isSink(n) { return SINK_ROLE.test(roleOf(n.group)); }
+  function isSink(n) {
+    // A subnet box has no role in its name: its hosts' traffic says whether it serves others or is the Internet.
+    if (n.proposal && n.proposal.kind === 'net') return n.proposal.category === 'internet' || n.proposal.category === 'shared';
+    return SINK_ROLE.test(roleOf(n.group));
+  }
   function appOf(group, kind) {
     if (kind === 'ip') return null;
     if (appMap[group] && appMap[group].app) return appMap[group].app;
@@ -41,23 +54,25 @@ require([
     return m ? m[1] : group;
   }
 
-  var SPL = '`hs_adm_pairs("$vrf$")` ' +
-    '| table vrf_name client client_app client_name client_kind server server_app server_name server_kind ' +
+  var TABLE = ' | table vrf_name client client_app client_name client_kind server server_app server_name server_kind ' +
     'server_port proto port pair flows bytes deny seen decision policy ' +
-    'client_map_app client_map_tier server_map_app server_map_tier | head 5000';
+    'client_map_app client_map_tier server_map_app server_map_tier | head ';
+  // VRF names the map searches for. hs_adm_policy_core.js and the hs_adm_pairs(4) macro check the same set, and
+  // test/unit/core.test.js keeps the two copies identical. Anything else could change the search, since a link
+  // can set the VRF input to any text.
+  var VRF_RE = /^(\*|[A-Za-z0-9_.:\/@+-]{1,64})$/;
+  // The search while an input is not valid: no tokens, returns nothing, and its results are not drawn.
+  var IDLE_SPL = '| makeresults count=0';
 
-  var search = new SearchManager({
-    id: 'hs_adm_map_search',
-    search: mvc.tokenSafe(SPL),
-    earliest_time: mvc.tokenSafe('$tr.earliest$'),
-    latest_time: mvc.tokenSafe('$tr.latest$'),
-    preview: false
-  }, { tokens: true });
+  // The VRF and prefix inputs reach the search only through inputs() below, which checks them first. The search
+  // text is set as a plain string, so Splunk puts no token into it; only the time range comes from tokens.
+  var search = null;
 
   var root = document.getElementById('hs-adm');
   var state = {
-    rows: [], mode: 'group', app: null, showDenied: false, selected: null,
-    view: 'map', loaded: false, range: { from: '', to: '' }
+    rows: [], mode: 'group', app: ALL, showDenied: false, selected: null,
+    view: 'map', loaded: false, range: { from: '', to: '' },
+    block: '', q: null, searchScope: null, rowsScope: null, rowLimit: ROW_LIMIT, searchRowLimit: ROW_LIMIT, appVrf: null
   };
 
   root.innerHTML =
@@ -74,16 +89,21 @@ require([
     '  <span class="hsadm-dl hsadm-maponly" role="group" aria-label="Download">Download' +
     '    <button type="button" class="hsadm-btn" data-dl="svg" title="Download the map as an SVG image">SVG</button>' +
     '    <button type="button" class="hsadm-btn" data-dl="png" title="Download the map as a PNG image">PNG</button>' +
-    '    <button type="button" class="hsadm-btn" data-dl="policy" title="Open the Policy tab and download this application\'s policy as YAML">Policy YAML</button>' +
-    '    <button type="button" class="hsadm-btn" data-dl="pdf" title="Download one PDF with the map and this application\'s policy">PDF report</button>' +
+    '    <button type="button" class="hsadm-btn" data-dl="policy">Policy YAML</button>' +
+    '    <button type="button" class="hsadm-btn" data-dl="pdf" title="Download one PDF with the map and its policy">PDF report</button>' +
     '  </span>' +
     '  <span class="hsadm-legend hsadm-maponly">' +
-    '    <i class="lg nog"></i>NOG <i class="lg netbox"></i>NetBox name <i class="lg ip"></i>Unmapped IP' +
+    '    <i class="lg nog"></i>NOG <i class="lg proposed"></i>Proposed NOG <i class="lg netbox"></i>NetBox name <i class="lg ip"></i>Unmapped IP' +
+    '    <i class="lg subnet"></i>Subnet (/24 or /64)' +
     '    <i class="le permit"></i>Permit <i class="le logonly"></i>Policy log only <i class="le deny"></i>Deny or dropped <i class="le none"></i>No policy log' +
     '  </span>' +
     '  <span class="hsadm-status hsadm-maponly"></span>' +
+    '  <span class="hsadm-note hsadm-maponly"></span>' +
     '</div>' +
     '<div class="hsadm-printhead"></div>' +
+    '<div class="hsadm-pending" role="status" style="display:none"></div>' +
+    '<div class="hsadm-busy" role="status" aria-live="polite" style="display:none"><span class="hsadm-spin" aria-hidden="true"></span>' +
+    '<span class="hsadm-busytext"></span></div>' +
     '<div class="hsadm-main"><div class="hsadm-canvas"></div><div class="hsadm-side" id="hsadm-details"></div></div>' +
     '<div class="hsadm-policy" style="display:none"></div>';
 
@@ -91,6 +111,9 @@ require([
   var side = root.querySelector('.hsadm-side');
   var printHead = root.querySelector('.hsadm-printhead');
   var status = root.querySelector('.hsadm-status');
+  var noteEl = root.querySelector('.hsadm-note');
+  var busyEl = root.querySelector('.hsadm-busy'), busyText = root.querySelector('.hsadm-busytext');
+  var pendingEl = root.querySelector('.hsadm-pending');
   var appSel = root.querySelector('.hsadm-app');
 
   // What the Policy tab builds from: the same rows, application, VRF and time range as the map.
@@ -100,33 +123,41 @@ require([
     return {
       rows: state.rows, app: state.app, appMap: appMap, vrf: tok('vrf') || '*',
       earliest: tok('tr.earliest'), latest: tok('tr.latest'), from: state.range.from, to: state.range.to,
-      truncated: state.rows.length >= ROW_LIMIT, loading: !state.loaded, failed: !!state.failed, error: state.error || ''
+      truncated: state.rows.length >= state.rowLimit, rowLimit: state.rowLimit,
+      loading: !state.loaded, failed: !!state.failed, error: state.error || '',
+      scope: state.rowsScope && state.rowsScope.active ? state.rowsScope : null, block: state.block
     };
   }
   // The Policy tab loads on its own, so the map keeps working even if the tab's files fail to load.
   // Splunk serves app files with a one-year cache, and only the view's own files carry the app build number in
   // their URL. So the tab's files load from the versioned folder of the view's stylesheet, and an upgrade reaches
   // every browser. Without that stylesheet link they load by module id, from the unversioned folder.
-  function policyModuleId() {
+  function staticBase() {
     var links = document.querySelectorAll('link[rel="stylesheet"]');
     for (var i = 0; i < links.length; i++) {
       var m = /^(.*\/app\/hypershield_adm)\/hs_adm_map\.css(?:[?#].*)?$/.exec(links[i].getAttribute('href') || '');
       if (!m) continue;
       try {
         require.config({ paths: { hypershield_adm_static: m[1] } });
-        return 'hypershield_adm_static/hs_adm_policy';
+        return 'hypershield_adm_static/';
       } catch (e) { break; }
     }
-    return '../app/hypershield_adm/hs_adm_policy';
+    return '../app/hypershield_adm/';
   }
+  var BASE = staticBase();
   var policyEl = root.querySelector('.hsadm-policy');
   // Until the tab's files arrive, a Policy YAML or PDF report click is remembered and run once they do.
   var yamlAsked = false, pdfAsked = false;
   var policy = { update: function () {}, show: function () {}, hide: function () {}, downloadYaml: function () { yamlAsked = true; },
     downloadReport: function () { pdfAsked = true; status.textContent = 'Loading the report files...'; }, preparePrint: function () { return false; } };
-  require([policyModuleId()], function (policyTab) {
+  require([BASE + 'hs_adm_policy'], function (policyTab) {
     policy = policyTab.create({ mvc: mvc, app: 'hypershield_adm', container: policyEl, getContext: policyContext,
-      mapReport: mapReport, notify: function (text) { status.textContent = text; } });
+      mapReport: mapReport, notify: function (text) { status.textContent = text; },
+      // The NOG lookup is read: proposed names avoid its names, as in the Policy tab, so grouped boxes are renamed.
+      onNogs: function () {
+        nogSeq++;
+        if (state.mode === 'group' && state.loaded && !state.block && Object.keys(grouping.byHost).length) render();
+      } });
     if (yamlAsked) policy.downloadYaml();
     if (pdfAsked) policy.downloadReport();
     if (state.view === 'policy') policy.show();
@@ -194,74 +225,266 @@ require([
       else { policy.downloadYaml(); setView('policy'); }
     });
   });
-  appSel.addEventListener('change', function () { state.app = appSel.value; state.selected = null; render(); policy.update(); });
+  appSel.addEventListener('change', function () {
+    state.app = appSel.value; state.selected = null; render(); policy.update();
+  });
   root.querySelector('.hsadm-denied').addEventListener('change', function (ev) {
     state.showDenied = ev.target.checked; state.selected = null; render();
   });
 
-  // The Policy tab waits while a search runs, and refuses to build from the rows of an earlier search that failed.
-  search.on('search:start', function () {
-    status.textContent = 'Searching...';
-    state.searchVrf = vrfToken();
-    state.loaded = false;
-    state.failed = false;
-    state.error = '';
-    policy.update();
-  });
-  search.on('search:failed search:error', function (a, b) {
-    var m = a && a.content && a.content.messages;
-    state.error = m && m.length ? m.map(function (x) { return x.text; }).join(' ') : typeof a === 'string' ? a : (b && b.message) || '';
-    status.textContent = 'Search failed';
-    state.loaded = true;
-    state.failed = true;
-    policy.update();
-  });
-  search.on('search:done', function (p) {
-    var c = (p && p.content) || {};
-    state.range = { from: c.earliestTime || '', to: c.latestTime || '' };
-    if (c.resultCount === 0) {
-      state.rows = []; state.rowsVrf = rowsVrf(); state.loaded = true; state.failed = false; fillApps(); render(); policy.update();
+  // ---------- inputs: VRF and prefixes ----------
+
+  // The core (hs_adm_policy_core.js) reads the prefix fields. If it does not load, the map still searches whole
+  // VRFs, and says so when a prefix field holds something.
+  var core = null, coreError = '';
+  function tokenModel() { return mvc.Components.getInstance('submitted') || mvc.Components.getInstance('default'); }
+  function tok(k) { var t = tokenModel(), v = t && t.get ? t.get(k) : null; return v == null ? '' : String(v); }
+  // The search for the inputs as they are now: { vrf, scope, spl, notes } or { error } when an input is not valid.
+  function inputs() {
+    var vrf = tok('vrf') || '*', from = tok('src_prefixes'), to = tok('dst_prefixes'), lim = tok('row_limit') || String(ROW_LIMIT);
+    var q = { vrf: vrf, scope: null, spl: '', notes: [], error: '', rowLimit: ROW_LIMIT };
+    if (!VRF_RE.test(vrf)) {
+      q.error = core ? core.vrfError(vrf) : 'The VRF "' + cut(vrf, 40) + '" has characters the map does not search for.';
+      return q;
     }
-  });
-  var results = search.data('results', { count: 0, output_mode: 'json_rows' });
-  results.on('data', function () {
-    var d = results.data();
-    appMap = {};
-    state.rows = d.rows.map(function (r) {
-      var o = {};
-      d.fields.forEach(function (k, i) { o[k] = r[i]; });
-      if (o.client_map_app || o.client_map_tier) appMap[o.client_app] = { app: o.client_map_app, tier: o.client_map_tier };
-      if (o.server_map_app || o.server_map_tier) appMap[o.server_app] = { app: o.server_map_app, tier: o.server_map_tier };
-      return o;
-    }).map(function (o) {
-      o.flows = +o.flows || 0;
-      o.bytes = +o.bytes || 0;
-      o.deny = String(o.deny) === '1';
-      o.decision = [].concat(o.decision || []);
-      o.policy = [].concat(o.policy || []);
-      o.client_appname = appOf(o.client_app, o.client_kind);
-      o.server_appname = appOf(o.server_app, o.server_kind);
-      return o;
+    if (!/^\d{1,6}$/.test(lim) || ROW_LIMITS.indexOf(+lim) < 0) {
+      q.error = 'Row limit "' + cut(lim, 20) + '" is not one of ' + ROW_LIMITS.map(fmtInt).join(', ') + '.';
+      return q;
+    }
+    q.rowLimit = +lim;
+    if (!core) {
+      if (/\S/.test(from + to)) {
+        q.error = 'The prefix fields need hs_adm_policy_core.js, which did not load' + (coreError ? ' (' + coreError + ')' : '') +
+          '. Clear them to see the whole VRF.';
+        return q;
+      }
+      q.spl = '`hs_adm_pairs("' + vrf + '", "*", "*", "one")`' + TABLE + q.rowLimit;
+      return q;
+    }
+    q.scope = core.scopeOf(from, to, tok('prefix_dir'));
+    if (q.scope.error) { q.error = q.scope.error; return q; }
+    q.notes = q.scope.notes;
+    var call = core.pairsCall(vrf, q.scope);
+    if (!call) { q.error = 'The inputs cannot go into a search.'; return q; }
+    q.spl = call + TABLE + q.rowLimit;
+    return q;
+  }
+  // Runs the search for the inputs, or stops and says which input is wrong.
+  // The line under the toolbar: how prefix entries were read, and whether the search hit its row limit.
+  function showNotes() {
+    var notes = state.q && !state.block ? state.q.notes.slice() : [];
+    if (!state.block && state.loaded && !state.failed && state.rows.length >= state.rowLimit) {
+      notes.push('The search stopped at its ' + fmtInt(state.rowLimit) + '-row limit, so some dependencies are missing. ' +
+        (state.rowLimit < ROW_LIMITS[ROW_LIMITS.length - 1] ? 'Raise the Row limit, narrow' : 'Narrow') +
+        ' the prefixes, pick one VRF or shorten the time range.');
+    }
+    noteEl.textContent = notes.join(' ');
+    noteEl.style.display = notes.length ? '' : 'none';
+  }
+  function applyInputs() {
+    var q = inputs();
+    state.q = q;
+    if (q.error) {
+      state.block = q.error;
+      state.rows = []; state.loaded = true; state.failed = false; state.error = '';
+      showNotes();
+      state.rowsVrf = q.vrf; state.rowsScope = null; state.range = { from: '', to: '' };
+      rowsSeq++;
+      busy(false);
+      if (search && search.settings.get('search') !== IDLE_SPL) search.settings.set('search', IDLE_SPL);
+      render(); policy.update();   // the Application list keeps its choice for when the inputs are fixed
+      return;
+    }
+    var was = state.block;
+    state.block = '';
+    showNotes();
+    if (!search) return;
+    if (search.settings.get('search') !== q.spl) search.settings.set('search', q.spl);
+    else if (was) search.startSearch();
+  }
+
+  function startSearch() {
+    var q = inputs();
+    state.q = q;
+    search = new SearchManager({
+      id: 'hs_adm_map_search',
+      search: q.error ? IDLE_SPL : q.spl,
+      earliest_time: mvc.tokenSafe('$tr.earliest$'),
+      latest_time: mvc.tokenSafe('$tr.latest$'),
+      preview: false
+    }, { tokens: true, tokenNamespace: 'submitted' });   // the time range reaches the search when Submit is pressed
+    // The Policy tab waits while a search runs, and refuses to build from the rows of an earlier search that failed.
+    // While an input is not valid, the idle search's events change nothing.
+    search.on('search:start', function () {
+      if (state.block) return;
+      status.textContent = 'Searching...';
+      state.searchVrf = state.q ? state.q.vrf : vrfToken();
+      state.searchScope = state.q ? state.q.scope : null;
+      state.searchRowLimit = state.q ? state.q.rowLimit : ROW_LIMIT;
+      busy(true);
+      state.loaded = false;
+      state.failed = false;
+      state.error = '';
+      showNotes();
+      policy.update();
     });
-    state.rowsVrf = rowsVrf();
-    state.selected = null;
-    state.loaded = true;
-    state.failed = false;
-    fillApps();
-    render();
-    policy.update();
+    search.on('search:progress', function (p) {
+      var c = (p && p.content) || {};
+      if (!state.block && typeof c.doneProgress === 'number') { busyPct = Math.round(c.doneProgress * 100) + '%'; showBusy(); }
+    });
+    search.on('search:cancelled', function () { busy(false); });
+    search.on('search:failed search:error', function (a, b) {
+      busy(false);
+      if (state.block) return;
+      var m = a && a.content && a.content.messages;
+      state.error = m && m.length ? m.map(function (x) { return x.text; }).join(' ') : typeof a === 'string' ? a : (b && b.message) || '';
+      status.textContent = 'Search failed';
+      state.loaded = true;
+      state.failed = true;
+      policy.update();
+    });
+    search.on('search:done', function (p) {
+      busy(false);
+      if (state.block) return;
+      var c = (p && p.content) || {};
+      state.range = { from: c.earliestTime || '', to: c.latestTime || '' };
+      if (c.resultCount === 0) {
+        state.rows = []; state.rowsVrf = rowsVrf(); state.rowsScope = state.searchScope; state.rowLimit = state.searchRowLimit; rowsSeq++;
+        state.loaded = true; state.failed = false; fillApps(); render(); policy.update();
+      }
+    });
+    var results = search.data('results', { count: 0, output_mode: 'json_rows' });
+    results.on('data', function () {
+      if (state.block) return;
+      var d = results.data();
+      appMap = {};
+      state.rows = d.rows.map(function (r) {
+        var o = {};
+        d.fields.forEach(function (k, i) { o[k] = r[i]; });
+        if (o.client_map_app || o.client_map_tier) appMap[o.client_app] = { app: o.client_map_app, tier: o.client_map_tier };
+        if (o.server_map_app || o.server_map_tier) appMap[o.server_app] = { app: o.server_map_app, tier: o.server_map_tier };
+        return o;
+      }).map(function (o) {
+        o.flows = +o.flows || 0;
+        o.bytes = +o.bytes || 0;
+        o.deny = String(o.deny) === '1';
+        o.decision = [].concat(o.decision || []);
+        o.policy = [].concat(o.policy || []);
+        o.client_appname = appOf(o.client_app, o.client_kind);
+        o.server_appname = appOf(o.server_app, o.server_kind);
+        return o;
+      });
+      state.rowsVrf = rowsVrf();
+      state.rowsScope = state.searchScope;
+      state.rowLimit = state.searchRowLimit;
+      rowsSeq++;
+      state.selected = null;
+      state.loaded = true;
+      state.failed = false;
+      fillApps();
+      render();
+      policy.update();
+    });
+    var t = tokenModel();
+    if (t && t.on) t.on('change:vrf change:src_prefixes change:dst_prefixes change:prefix_dir change:row_limit', applyInputs);
+    var d = mvc.Components.getInstance('default');
+    if (d && d !== t && d.on) d.on('change', pendingCheck);
+    if (t && t.on) t.on('change', pendingCheck);
+    if (q.error) applyInputs();
+    else showNotes();
+  }
+
+  // The banner over the map while a search runs: what is searched, Splunk's progress and the time so far.
+  var busyTimer = null, busyStart = 0, busyPct = '';
+  function showBusy() {
+    var q = state.q || {}, parts = [q.vrf && q.vrf !== '*' ? 'VRF ' + q.vrf : 'all VRFs'];
+    if (q.scope && q.scope.active) parts.push('prefixes: ' + q.scope.text);
+    parts.push('up to ' + fmtInt(q.rowLimit || ROW_LIMIT) + ' rows');
+    if (busyPct) parts.push(busyPct);
+    parts.push(Math.floor((Date.now() - busyStart) / 1000) + ' s');
+    busyText.textContent = 'Searching ' + parts.join(' · ');
+  }
+  function busy(on) {
+    clearInterval(busyTimer);
+    busyTimer = null;
+    root.classList.toggle('hsadm-searching', !!on);
+    busyEl.style.display = on ? '' : 'none';
+    if (!on) return;
+    busyStart = Date.now();
+    busyPct = '';
+    showBusy();
+    busyTimer = setInterval(showBusy, 1000);
+  }
+  // With the Submit button, Splunk keeps edited inputs in the default token model until Submit. The line above the map
+  // says when they differ from the inputs of the map on screen.
+  var FORM_TOKENS = ['vrf', 'src_prefixes', 'dst_prefixes', 'prefix_dir', 'row_limit', 'tr.earliest', 'tr.latest'];
+  function pendingCheck() {
+    var d = mvc.Components.getInstance('default'), sub = mvc.Components.getInstance('submitted');
+    var changed = !!(d && sub && d !== sub) && FORM_TOKENS.some(function (k) {
+      var a = d.get('form.' + k);
+      if (a === undefined) return false;
+      var b = sub.get(k);
+      return String(a == null ? '' : a) !== String(b == null ? '' : b);
+    });
+    pendingEl.textContent = changed ? 'The inputs above have changed. Press Submit to search with them.' : '';
+    pendingEl.style.display = changed ? '' : 'none';
+  }
+  function fmtInt(n) { return Number(n).toLocaleString('en-US'); }
+  noteEl.style.display = 'none';
+  require([BASE + 'hs_adm_policy_core'], function (c) { core = c; startSearch(); }, function (err) {
+    coreError = (err && err.message) || String(err);
+    startSearch();
   });
+  hintInputs();
+
   function rowsVrf() { return state.searchVrf == null ? vrfToken() : state.searchVrf; }
   // Export > Print, or the browser's own print: the map on the first page and the policy after it, when one
   // application is shown and its policy is ready. Otherwise only the view on screen prints.
   window.addEventListener('beforeprint', function () {
-    var both = !!(state.app && state.app !== ALL && state.loaded && !state.failed && policy.preparePrint());
+    var both = !!(state.loaded && !state.failed && !state.block && policy.preparePrint());
     root.classList.toggle('hsadm-printboth', both);
   });
   window.addEventListener('afterprint', function () { root.classList.remove('hsadm-printboth'); });
   setView(/^#policy$/.test(location.hash) ? 'policy' : 'map');
 
-  // Applications ranked by how many groups they have; the busiest one is shown first.
+  // Example text in the prefix inputs. Simple XML has no placeholder setting, and the inputs can appear a moment
+  // after this script runs.
+  function hintInputs(tries) {
+    var hints = { hs_src_prefixes: 'any, or 10.20.0.0/16, !10.20.9.0/24', hs_dst_prefixes: 'any, or 10.30.1.0/24, 2001:db8::/48' };
+    var left = 0;
+    Object.keys(hints).forEach(function (id) {
+      var box = document.querySelector('#' + id + ' input[type="text"], input#' + id);
+      if (box) {
+        if (!box.getAttribute('placeholder')) box.setAttribute('placeholder', hints[id]);
+        box.setAttribute('title', 'Prefixes or addresses, IPv4 or IPv6, separated by commas or spaces. ' +
+          'Put ! in front of a prefix to leave it out. Empty means any address.');
+      } else left++;
+    });
+    if (left && (tries || 0) < 20) setTimeout(function () { hintInputs((tries || 0) + 1); }, 250);
+  }
+
+  // Enter in a prefix box submits the form, as in most web forms; Splunk's own text input waits for Submit.
+  document.addEventListener('keyup', function (ev) {
+    if ((ev.key !== 'Enter' && ev.keyCode !== 13) || ev.isComposing) return;
+    var t = ev.target;
+    if (!t || !t.closest || !t.closest('#hs_src_prefixes, #hs_dst_prefixes')) return;
+    setTimeout(function () {
+      var b = document.querySelector('.dashboard-form-submit button, #submit button');
+      if (b && !b.disabled) b.click();
+    }, 0);
+  });
+
+  // Policy YAML: with one application, that application's policy; with All applications, the policy for every
+  // dependency in the map's VRF and prefixes.
+  function policyButton() {
+    var pb = root.querySelector('.hsadm-btn[data-dl="policy"]');
+    pb.title = !state.app || state.app === ALL ? 'Open the Policy tab and download the policy for the map\'s VRF and prefixes as YAML'
+      : 'Open the Policy tab and download this application\'s policy as YAML';
+  }
+  policyButton();
+
+  // Applications ranked by how many groups they have. The map shows All applications until you pick one, and again after
+  // a change of VRF, or when the application you picked is not in the new data.
   function fillApps() {
     var count = {};
     state.rows.forEach(function (r) {
@@ -272,10 +495,12 @@ require([
     var apps = Object.keys(count).sort(function (a, b) {
       return Object.keys(count[b]).length - Object.keys(count[a]).length || a.localeCompare(b);
     });
-    if (state.app !== ALL && apps.indexOf(state.app) < 0) state.app = apps[0] || ALL;
-    appSel.innerHTML = apps.map(function (a) {
+    if (state.appVrf != null && state.appVrf !== state.rowsVrf) state.app = ALL;
+    state.appVrf = state.rowsVrf;
+    if (!state.app || (state.app !== ALL && apps.indexOf(state.app) < 0)) state.app = ALL;
+    appSel.innerHTML = '<option value="' + ALL + '">All applications</option>' + apps.map(function (a) {
       return '<option value="' + esc(a) + '">' + esc(a) + ' (' + Object.keys(count[a]).length + ' groups)</option>';
-    }).join('') + '<option value="' + ALL + '">All applications</option>';
+    }).join('');
     appSel.value = state.app;
   }
 
@@ -299,15 +524,42 @@ require([
   }
 
   // Collapse IP level rows into nodes and edges for the current mode and application.
+  // Hosts outside NOGs in Group view, grouped as the Policy tab proposes them (deriveRules in hs_adm_policy_core.js):
+  // hosts with exactly the same dependencies share one box, and the others one box per /24 (IPv4) or /64 (IPv6) when
+  // two or more are in it. Worked out once per search result, application, Show denied and NOG lookup.
+  var grouping = { sig: '', byHost: {} }, rowsSeq = 0, nogSeq = 0;
+  function hostGroups() {
+    if (!core || state.mode !== 'group') return {};
+    var sig = rowsSeq + '|' + state.app + '|' + (state.showDenied ? 1 : 0) + '|' + nogSeq;
+    if (grouping.sig === sig) return grouping.byHost;
+    var byHost = {};
+    try {
+      var all = state.app === ALL, vrf = drawnVrf(), sc = state.rowsScope && state.rowsScope.active ? state.rowsScope : null;
+      var d = core.deriveRules(state.rows, { app: all ? '' : state.app, scope: sc, base: all ? core.scopeBase(vrf, sc) : '', vrf: vrf,
+        appMap: appMap, includeDenied: state.showDenied, knownNames: policy.nogNames ? policy.nogNames() : null });
+      d.groups.forEach(function (g) {
+        if (g.kind !== 'one') g.hosts.forEach(function (h) { byHost[g.vrf + '|' + h.ip] = g; });
+      });
+    } catch (e) {
+      if (window.console && console.error) console.error('Hypershield ADM map: hosts outside NOGs could not be grouped', e);
+    }
+    grouping = { sig: sig, byHost: byHost };
+    return byHost;
+  }
+
   function buildGraph() {
-    var nodes = {}, edges = {};
+    var nodes = {}, edges = {}, proposals = hostGroups();
     function node(vrf, ip, group, name, kind, appname) {
       // Host view expands the application tiers only; shared services and the Internet stay one node each.
       var asGroup = state.mode === 'group' || SINK_ROLE.test(roleOf(group));
-      var key = asGroup ? vrf + '|' + group : vrf + '|' + ip;
+      var pg = state.mode === 'group' && kind !== 'nog' ? proposals[vrf + '|' + ip] : null;
+      var key = pg ? vrf + '|#' + pg.name : asGroup ? vrf + '|' + group : vrf + '|' + ip;
       var n = nodes[key];
       if (!n) {
-        n = nodes[key] = {
+        n = nodes[key] = pg ? {
+          key: key, vrf: vrf, group: pg.name, appname: '', kind: pg.kind === 'net' ? 'subnet' : 'proposed', members: {}, collapsed: true,
+          label: pg.kind === 'net' ? pg.cidr : pg.name, sub: '', proposal: pg
+        } : {
           key: key, vrf: vrf, group: group, appname: appname, kind: kind, members: {}, collapsed: asGroup,
           label: asGroup ? group : (name || ip),
           sub: asGroup ? '' : (group !== (name || ip) ? group : ip)
@@ -339,46 +591,121 @@ require([
   }
 
   // Longest path layering, capped so cycles cannot loop forever, then one barycenter pass.
+  // The 1.1.0 loop below can pass over every line once per box where traffic runs in a circle. Up to this much work it
+  // still sets the ranks, so maps of 1.1.0 size keep their layout. Above it, a linear-time ranking takes over; where no
+  // traffic runs in a circle, both give the same ranks.
+  var LAYOUT_EXACT_WORK = 25000000;
   function layoutLane(nodes, edges) {
     var n = nodes.length;
     // The role in the NOG name gives a minimum tier, so a tier with no observed upstream still sits in order.
     nodes.forEach(function (x) { x.rank = tierHint(roleOf(x.group)); });
-    for (var it = 0; it < n; it++) {
-      var changed = false;
-      edges.forEach(function (e) {
-        if (e.to.rank < e.from.rank + 1 && e.from.rank + 1 < n + 5) {
-          e.to.rank = e.from.rank + 1;
-          changed = true;
-        }
-      });
-      if (!changed) break;
+    if (n * edges.length <= LAYOUT_EXACT_WORK) {
+      for (var it = 0; it < n; it++) {
+        var changed = false;
+        edges.forEach(function (e) {
+          if (e.to.rank < e.from.rank + 1 && e.from.rank + 1 < n + 5) {
+            e.to.rank = e.from.rank + 1;
+            changed = true;
+          }
+        });
+        if (!changed) break;
+      }
+    } else {
+      rankLinear(nodes, edges);
     }
+    // Each box's callers, listed once, so the barycenter pass reads only a box's own lines.
+    var preds = {};
+    edges.forEach(function (e) { (preds[e.to.key] = preds[e.to.key] || []).push(e.from); });
     var cols = [];
     nodes.forEach(function (x) { (cols[x.rank] = cols[x.rank] || []).push(x); });
     cols = cols.filter(Boolean);
+    var rows = 0;
     cols.forEach(function (col, ci) {
       col.forEach(function (x) {
-        var preds = edges.filter(function (e) { return e.to === x && e.from.col !== undefined; });
-        x.bary = preds.length ? preds.reduce(function (a, e) { return a + e.from.row; }, 0) / preds.length : 0;
+        var sum = 0, cnt = 0;
+        (preds[x.key] || []).forEach(function (f) { if (f.col !== undefined) { sum += f.row; cnt++; } });
+        x.bary = cnt ? sum / cnt : 0;
       });
       col.sort(function (a, b) { return a.bary - b.bary || a.label.localeCompare(b.label); });
       col.forEach(function (x, ri) { x.col = ci; x.row = ri; });
+      if (col.length > rows) rows = col.length;
     });
-    return { cols: cols.length, rows: Math.max.apply(null, cols.map(function (c) { return c.length; })) };
+    return { cols: cols.length, rows: rows };
+  }
+  // Longest-path ranks in time proportional to boxes plus lines: lines that close a circle are found with a depth-first
+  // search and left out, then ranks are pushed along the rest in topological order.
+  function rankLinear(nodes, edges) {
+    var idx = {}, out = [], seen = [], back = {};
+    nodes.forEach(function (x, i) { idx[x.key] = i; out.push([]); seen.push(0); });
+    edges.forEach(function (e, ei) {
+      var a = idx[e.from.key], b = idx[e.to.key];
+      if (a !== undefined && b !== undefined) out[a].push({ to: b, ei: ei });
+    });
+    for (var s0 = 0; s0 < nodes.length; s0++) {
+      if (seen[s0]) continue;
+      var stack = [[s0, 0]];
+      seen[s0] = 1;
+      while (stack.length) {
+        var top = stack[stack.length - 1], u = top[0];
+        if (top[1] < out[u].length) {
+          var o = out[u][top[1]++];
+          if (seen[o.to] === 1) back[o.ei] = true;
+          else if (!seen[o.to]) { seen[o.to] = 1; stack.push([o.to, 0]); }
+        } else {
+          seen[u] = 2;
+          stack.pop();
+        }
+      }
+    }
+    var indeg = nodes.map(function () { return 0; }), queue = [], head = 0;
+    out.forEach(function (list) { list.forEach(function (o) { if (!back[o.ei]) indeg[o.to]++; }); });
+    indeg.forEach(function (d, i) { if (!d) queue.push(i); });
+    while (head < queue.length) {
+      var v = queue[head++];
+      out[v].forEach(function (o) {
+        if (back[o.ei]) return;
+        if (nodes[o.to].rank < nodes[v].rank + 1) nodes[o.to].rank = nodes[v].rank + 1;
+        if (!--indeg[o.to]) queue.push(o.to);
+      });
+    }
   }
 
   function render() {
     canvas.innerHTML = '';
     printHead.textContent = headText();
-    var pb = root.querySelector('.hsadm-btn[data-dl="policy"]');
-    pb.disabled = !state.app || state.app === ALL;
-    pb.title = pb.disabled ? 'Choose one application first: a policy covers one application'
-      : 'Open the Policy tab and download this application\'s policy as YAML';
+    policyButton();
+    state.notDrawn = 0;
+    if (state.block) {
+      status.textContent = 'Not searched';
+      canvas.innerHTML = '<div class="hsadm-empty hsadm-blocked" role="alert">' + esc(state.block) +
+        ' The map searches again when the inputs above are valid.</div>';
+      showSide(null);
+      return;
+    }
+    showNotes();
     var g = buildGraph();
     var all = Object.keys(g.nodes).map(function (k) { return g.nodes[k]; });
     status.textContent = all.length + ' nodes, ' + g.edges.length + ' dependencies';
+    var viewKey = rowsSeq + '|' + state.mode + '|' + state.app + '|' + (state.showDenied ? 1 : 0);
+    if ((all.length > DRAW_MAX_BOXES || g.edges.length > DRAW_MAX_LINES) && state.drawAnyway !== viewKey) {
+      state.notDrawn = all.length;
+      status.textContent += ' (not drawn)';
+      canvas.innerHTML = '<div class="hsadm-empty hsadm-toobig" role="status"><p>This view has ' + fmtInt(all.length) + ' boxes and ' +
+        fmtInt(g.edges.length) + ' lines. The map draws up to ' + fmtInt(DRAW_MAX_BOXES) + ' boxes and ' + fmtInt(DRAW_MAX_LINES) +
+        ' lines at once, so the browser stays responsive.</p><p>' + (state.mode === 'host' ? 'Use Group view, pick' : 'Pick') +
+        ' one application, or narrow the prefixes. The Policy tab still uses every row.</p>' +
+        '<p><button type="button" class="hsadm-btn hsadm-drawanyway">Draw anyway</button> <span class="muted">This can keep the browser busy for minutes.</span></p></div>';
+      canvas.querySelector('.hsadm-drawanyway').addEventListener('click', function () {
+        state.drawAnyway = viewKey;
+        status.textContent = 'Drawing...';
+        setTimeout(render, 30);
+      });
+      showSide(null);
+      return;
+    }
     if (!all.length) {
-      canvas.innerHTML = '<div class="hsadm-empty">No flows in this time range.</div>';
+      canvas.innerHTML = '<div class="hsadm-empty">' + (scopeText() ? 'No flows inside these prefixes in this time range.' :
+        'No flows in this time range.') + '</div>';
       showSide(null);
       return;
     }
@@ -441,13 +768,16 @@ require([
     var edgeEls = [], nodeEls = [];
     // Line width scales with host pairs between groups. Loops are left out of the scale, so a busy loop
     // does not thin every other edge, and are capped at the widest edge.
-    var maxPairs = Math.max.apply(null, g.edges.filter(function (e) { return e.from !== e.to; })
-      .map(function (e) { return Object.keys(e.pairs).length; }).concat([1]));
+    var maxPairs = 1, between = {};
+    g.edges.forEach(function (e) {
+      if (e.from !== e.to) maxPairs = Math.max(maxPairs, Object.keys(e.pairs).length);
+      between[e.from.key + '>' + e.to.key] = (between[e.from.key + '>' + e.to.key] || 0) + 1;
+    });
 
     g.edges.forEach(function (e) {
       var a = e.from, b = e.to, d;
       // A denied edge between the same two nodes as a permitted one runs a little lower.
-      var off = e.deny && g.edges.some(function (o) { return o !== e && o.from === a && o.to === b; }) ? 14 : 0;
+      var off = e.deny && between[a.key + '>' + b.key] > 1 ? 14 : 0;
       var x1 = a.x + NODE_W, y1 = a.y + NODE_H / 2 + off, x2 = b.x, y2 = b.y + NODE_H / 2 + off;
       var lx, ly, label = true;
       if (a === b) {
@@ -498,14 +828,15 @@ require([
       var gEl = el('g', { class: 'node ' + x.kind, transform: 'translate(' + x.x + ',' + x.y + ')' }, svg);
       el('rect', { width: NODE_W, height: NODE_H, rx: 8, class: 'node-box' }, gEl);
       var t = el('text', { x: 12, y: 20, class: 'node-label' }, gEl);
-      t.textContent = x.label.length > 28 ? cut(x.label, 27) + '…' : x.label;
+      // A proposed name starts with the application or the VRF and prefixes; its end tells the groups apart.
+      t.textContent = x.label.length <= 28 ? x.label : x.kind === 'proposed' ? '…' + x.label.slice(-27) : cut(x.label, 27) + '…';
       var count = Object.keys(x.members).length;
       var s = el('text', { x: 12, y: 37, class: 'node-sub' }, gEl);
-      s.textContent = x.collapsed
-        ? count + (count === 1 ? ' host' : ' hosts') + (x.kind === 'ip' ? ' · not in a NOG' : '')
+      s.textContent = x.kind === 'proposed' ? 'Proposed NOG · ' + fmtInt(count) + ' hosts'
+        : x.collapsed ? fmtInt(count) + (count === 1 ? ' host' : ' hosts') + (x.kind === 'ip' || x.kind === 'subnet' ? ' · not in a NOG' : '')
         : (x.sub.length > 32 ? cut(x.sub, 31) + '…' : x.sub);
       var title = el('title', {}, gEl);
-      title.textContent = x.label;
+      title.textContent = x.label + (x.kind === 'subnet' ? ' (proposed NOG ' + x.proposal.name + ')' : '');
       gEl.addEventListener('click', function (ev) { ev.stopPropagation(); select({ node: x }); });
       gEl.addEventListener('mouseenter', function () { highlight(x); });
       gEl.addEventListener('mouseleave', function () { highlight(state.selected && state.selected.node); });
@@ -583,12 +914,14 @@ require([
   // The VRF of the rows on screen, which is the VRF input's value when their search started: after a failed or
   // running search, the input already shows the next VRF.
   function drawnVrf() { return state.rowsVrf == null ? vrfToken() : state.rowsVrf; }
+  // The prefixes of the rows on screen, such as "source 10.20.0.0/16, destination any", or "" for the whole VRF.
+  function scopeText() { return state.rowsScope && state.rowsScope.active ? state.rowsScope.text : ''; }
   function headText() {
     var app = !state.app || state.app === ALL ? 'All applications' : 'Application ' + state.app;
     var v = drawnVrf();
     var vrf = v === '*' ? 'all VRFs' : 'VRF ' + v;
-    var range = rangeText();
-    return 'ADM Map · ' + app + ' · ' + vrf + (range ? ' · ' + range : '');
+    var range = rangeText(), scope = scopeText();
+    return 'ADM Map · ' + app + ' · ' + vrf + (scope ? ' · Prefixes: ' + scope : '') + (range ? ' · ' + range : '');
   }
   function slug(s) { return String(s || '').replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'all'; }
   function fileBase(prefix) {
@@ -641,9 +974,12 @@ require([
     copy.insertBefore(title, copy.firstChild);
     return { text: '<?xml version="1.0" encoding="UTF-8"?>\n' + xmlSafe(new XMLSerializer().serializeToString(copy)), w: +w, h: +h };
   }
+  function notDrawnText() {
+    return 'The map is not drawn: ' + fmtInt(state.notDrawn) + ' boxes. Press Draw anyway first, or narrow the map.';
+  }
   function downloadSvg() {
     var m = mapSvg();
-    if (!m) { status.textContent = 'Nothing to download: the map is empty.'; return; }
+    if (!m) { status.textContent = state.notDrawn ? notDrawnText() : 'Nothing to download: the map is empty.'; return; }
     saveBlob(new Blob([m.text], { type: 'image/svg+xml;charset=utf-8' }), fileBase() + '.svg');
   }
   // The map drawn on a canvas at scale, from the same standalone SVG as the downloads. done(err, canvas): canvas is
@@ -673,7 +1009,7 @@ require([
   function downloadPng() {
     mapCanvas(2, function (err, c) {
       if (err) { status.textContent = 'PNG download failed. Use SVG.'; return; }
-      if (!c) { status.textContent = 'Nothing to download: the map is empty.'; return; }
+      if (!c) { status.textContent = state.notDrawn ? notDrawnText() : 'Nothing to download: the map is empty.'; return; }
       try {
         c.toBlob(function (blob) {
           if (blob) saveBlob(blob, fileBase() + '.png');
@@ -691,8 +1027,10 @@ require([
       if (err) { done(err); return; }
       var meta = { app: !state.app || state.app === ALL ? 'All applications' : 'Application ' + state.app,
         vrf: drawnVrf() === '*' ? 'all VRFs' : 'VRF ' + drawnVrf(),
-        range: rangeText() || 'the selected time range',
-        fileBase: fileBase('adm-report-'), image: null };
+        range: rangeText() || 'the selected time range', scope: scopeText(),
+        fileBase: fileBase('adm-report-'), image: null,
+        note: state.notDrawn ? 'The map has ' + fmtInt(state.notDrawn) + ' boxes, more than it draws at once, so the report has no map image. ' +
+          'Use Group view, pick one application or narrow the prefixes for a map.' : '' };
       if (!c) { done(null, meta); return; }
       try {
         var bin = atob(c.toDataURL('image/jpeg', 0.92).split(',')[1]), bytes = new Uint8Array(bin.length);
@@ -710,10 +1048,15 @@ require([
     if (!sel) {
       side.innerHTML = CLOSE + '<h3>Details</h3><p class="muted">Click a node or a dependency. ' +
         'Hover a node to trace what it talks to.</p>' +
-        '<p class="muted">A loop on a group is traffic between hosts of that group. ' +
-        'The Policy tab turns this application\'s dependencies into allow rules.</p>' +
+        '<p class="muted">A loop on a group is traffic between hosts of that group. Dashed boxes are hosts outside any NOG, ' +
+        'grouped as the Policy tab proposes them: hosts with the same dependencies, or the rest of a /24 or /64. ' +
+        'The Policy tab turns one application\'s dependencies, or with All applications every dependency on the map, into allow rules.</p>' +
         '<p class="muted">Width of a line = number of distinct host pairs. ' +
-        'Data is the 15 minute IPFIX summary plus DPU policy logs, so the newest quarter hour of IPFIX appears after the next scheduled run.</p>';
+        'The map covers the whole time range you pick. IPFIX comes from the edge summary, which Splunk extends every ' +
+        '15 minutes, so the newest quarter hour appears after its next run. DPU policy logs are read directly.</p>' +
+        '<p class="muted">Source and Destination prefixes above the map narrow it inside the VRF. Source is the side ' +
+        'that opens the connection. Put ! in front of a prefix to leave it out. Row limit caps the rows the search ' +
+        'returns, up to 50,000. Press Submit to search after changing the inputs.</p>';
       return;
     }
     var h = '';
@@ -724,11 +1067,19 @@ require([
       h += '<h3>' + esc(n.label) + '</h3><div class="muted">VRF ' + esc(n.vrf) +
         (n.appname ? ' · application ' + esc(n.appname) : '') +
         (state.mode === 'host' ? ' · group ' + esc(n.group) : '') + '</div>';
-      h += '<h4>Members</h4><table>';
-      Object.keys(n.members).sort().forEach(function (ip) {
+      var members = Object.keys(n.members).sort();
+      if (n.proposal) {
+        h += '<p class="muted">' + (n.proposal.kind === 'net'
+          ? fmtInt(members.length) + ' hosts outside any NOG in ' + esc(n.proposal.cidr) + ' whose dependencies differ. The Policy tab ' +
+            'proposes them as one NOG, ' + esc(n.proposal.name) + ', so each rule for it lets every host in it do what any one of them did.'
+          : fmtInt(members.length) + ' hosts outside any NOG with exactly the same dependencies. The Policy tab proposes them as NOG ' +
+            esc(n.proposal.name) + '.') + '</p>';
+      }
+      h += '<h4>Members (' + fmtInt(members.length) + ')</h4><table>';
+      members.slice(0, SIDE_MAX).forEach(function (ip) {
         h += '<tr><td>' + esc(ip) + '</td><td class="muted">' + esc(n.members[ip]) + '</td></tr>';
       });
-      h += '</table>';
+      h += '</table>' + more(members.length);
       h += '<h4>Consumes (' + outs.length + ')</h4>' + depList(outs, 'to');
       h += '<h4>Provides to (' + ins.length + ')</h4>' + depList(ins, 'from');
     } else {
@@ -748,18 +1099,22 @@ require([
         return '<tr><td>' + esc(p) + '</td><td class="' + (e.policies[p] === 'permit' ? 'ok' : 'bad') + '">' +
           esc(e.policies[p]) + '</td></tr>';
       }).join('') + '</table>' : '<p class="muted">No FWPOLICY log for this dependency in the time range.</p>';
-      h += '<h4>Host pairs</h4><table>' + Object.keys(e.pairs).sort().map(function (p) {
+      var pairs = Object.keys(e.pairs).sort();
+      h += '<h4>Host pairs (' + fmtInt(pairs.length) + ')</h4><table>' + pairs.slice(0, SIDE_MAX).map(function (p) {
         return '<tr><td>' + esc(p.replace('>', ' → ')) + '</td></tr>';
-      }).join('') + '</table>';
+      }).join('') + '</table>' + more(pairs.length);
     }
     side.innerHTML = CLOSE + h;
   }
 
   function depList(list, end) {
     if (!list.length) return '<p class="muted">None seen.</p>';
-    return '<table>' + list.map(function (e) {
+    return '<table>' + list.slice(0, SIDE_MAX).map(function (e) {
       return '<tr><td' + (e.deny ? ' class="bad"' : '') + '>' + esc(e[end].label) + '</td><td class="muted">' +
         esc(Object.keys(e.ports).join(', ')) + '</td></tr>';
-    }).join('') + '</table>';
+    }).join('') + '</table>' + more(list.length);
   }
+  // Long lists in the Details panel stop here, so a box of thousands of hosts opens at once.
+  var SIDE_MAX = 200;
+  function more(n) { return n > SIDE_MAX ? '<p class="muted">and ' + fmtInt(n - SIDE_MAX) + ' more</p>' : ''; }
 });

@@ -19,7 +19,7 @@ The fixture file sets `window.__HS_FIXTURES__ = { tokens, user, earliestIso, lat
 - `amdStrict: true` resolves module ids exactly as stock require.js does. There, `'../app/hypershield_adm/y'` listed inside module `'../app/hypershield_adm/x'` becomes `'../app/app/hypershield_adm/y'`, so use `'./y'`. By default the harness resolves such ids from the app root and logs a warning.
 
 `window.__HS_MOCK__`:
-- `setToken(name, value)`, `getToken(name)`, `tokens()`: the `default` and `submitted` token models share their values.
+- `setToken(name, value)`: an input changed and was submitted (both token models). `setInput(name, value)`: an input changed in the form only (`form.<name>` and `<name>` in the `default` model); `submit()` then copies `default` into `submitted`, as the Submit button does. `getToken(name)` and `tokens()` read the submitted tokens, `defaultToken(name)` the default ones. A search manager created with `{ tokenNamespace: 'submitted' }` reads the submitted tokens and waits for `submit()`.
 - `calls`: every service call, as method, normalized path, query, parsed body and status.
 - `searches`: every dispatched search, with the resolved SPL, the times and the fixture index.
 - `kvDump(collection?)`, `kvReset(seed?)`.

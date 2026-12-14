@@ -1,5 +1,6 @@
 // Hypershield ADM policy builder: the Policy tab on ADM Map.
-// Turns the map's dependencies for one application into ordered allow rules that reference network object
+// Turns the map's dependencies for one application, or with All applications every dependency in the map's VRF and
+// prefixes, into ordered allow rules that reference network object
 // groups (NOGs) by name, lets you edit them, keeps drafts in the KV store (collection hs_adm_policy_drafts),
 // and downloads the Hypershield 10.0 REST body for POST /api/hs/v1/policies as YAML or JSON, the proposed
 // NOGs for hosts outside any NOG, the rules as CSV, and a PDF report with the map and the policy.
@@ -57,7 +58,9 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
     var service = mvc.createService({ owner: 'nobody', app: opts.app || 'hypershield_adm' });
     var st = {
       visible: false, stale: true,
-      cur: null,          // { key, app, vrf, policy, record, dirty, loaded, loading, kvError }
+      cur: null,          // { key, kind, app, vrf, scopeKey, label, policy, record, dirty, loaded, loading, kvError }
+      prompt: null,       // with All applications, the VRF policy offered until you press its button
+      scopeOn: dict(),    // draft keys of the VRF policies you opened on this page
       cache: dict(),      // draft key -> cur, so switching application keeps unsaved edits
       nog: { state: 'idle', index: dict(), names: [], error: '' },
       collection: 'unknown', // ok | missing | unknown: whether the drafts collection exists
@@ -104,6 +107,8 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
           st.nog.index = core.buildNogIndex((res && res.results) || []);
         }
         st.nog.names = Object.keys(st.nog.index).sort();
+        // The map names its groups of hosts outside NOGs as this tab does, so it redraws with the lookup's names.
+        if (opts.onNogs) opts.onNogs();
         // Hidden, carry on loading the draft, so that Policy YAML on the map can make the file at once.
         if (st.visible) refresh(); else current(false);
       });
@@ -146,10 +151,11 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         } else if (err) {
           cur.record = null;
           cur.kvError = 'Drafts are unavailable (' + errText(err) + '). Check that the KV store is running.';
-        } else if (data.app !== cur.app || String(data.vrf || '*') !== String(cur.vrf || '*')) {
+        } else if (String(data.vrf || '*') !== String(cur.vrf || '*') || (cur.kind === 'scope'
+          ? data.kind !== 'scope' || data.scope_key !== cur.scopeKey : data.kind === 'scope' || data.app !== cur.app)) {
           cur.record = null;
-          cur.kvError = 'The saved record under this draft key is for application ' + (data && data.app) + ', VRF ' +
-            (data && data.vrf) + ', so it was not opened. Saving asks before it replaces that record.';
+          cur.kvError = 'The saved record under this draft key is for ' + (data.kind === 'scope' ? 'the prefixes ' + (data.scope || data.scope_key) :
+            'application ' + data.app) + ', VRF ' + data.vrf + ', so it was not opened. Saving asks before it replaces that record.';
         } else {
           cur.record = data;
           try {
@@ -159,21 +165,31 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
             cur.kvError = 'The saved draft could not be read (' + e.message + '). Saving replaces it.';
           }
         }
-        if (st.visible && st.cur === cur) refresh();
+        if (st.visible && (st.cur === cur || st.prompt === cur)) refresh();
       });
     }
 
+    // What the tab builds for: the application picked on the map, or with All applications every dependency in the
+    // map's VRF and prefixes (a VRF policy, one draft per VRF and prefix set).
+    function subject(ctx) {
+      if (ctx.app && ctx.app !== ALL) return { kind: 'app', app: ctx.app, key: core.draftKey(ctx.app, ctx.vrf), label: ctx.app };
+      var sc = ctx.scope || null;
+      return { kind: 'scope', app: '', key: core.scopeDraftKey(ctx.vrf, sc), scopeKey: core.scopeKeyOf(sc), base: core.scopeBase(ctx.vrf, sc),
+        label: 'VRF ' + (ctx.vrf && ctx.vrf !== '*' ? ctx.vrf : 'all') + (sc && sc.text ? ', ' + sc.text : '') };
+    }
+
     function derive(includeDenied) {
-      var ctx = st.ctx;
-      return core.deriveRules(ctx.rows, { app: ctx.app, appMap: ctx.appMap, includeDenied: includeDenied, knownNames: st.nog.index });
+      var ctx = st.ctx, s = subject(ctx);
+      return core.deriveRules(ctx.rows, { app: s.app, scope: ctx.scope, base: s.base, vrf: ctx.vrf, appMap: ctx.appMap,
+        includeDenied: includeDenied, knownNames: st.nog.index });
     }
 
     // A policy built from the current map data. Keeps the name, namespace, labels and denied setting of prev.
     function fresh(prev) {
-      var ctx = st.ctx;
+      var ctx = st.ctx, s = subject(ctx);
       var p = core.newPolicy({
-        app: ctx.app, vrf: ctx.vrf, earliest: ctx.earliest, latest: ctx.latest, from: ctx.from, to: ctx.to,
-        truncated: ctx.truncated, includeDenied: prev ? prev.includeDenied : false
+        kind: s.kind, app: s.app, base: s.base, vrf: ctx.vrf, earliest: ctx.earliest, latest: ctx.latest, from: ctx.from, to: ctx.to,
+        truncated: ctx.truncated, rowLimit: ctx.rowLimit, includeDenied: prev ? prev.includeDenied : false, scope: ctx.scope
       });
       if (prev) { p.name = prev.name; p.namespace = prev.namespace; p.labels = clone(prev.labels); }
       var d = st.derived && st.derived.includeDenied === p.includeDenied ? st.derived : derive(p.includeDenied);
@@ -192,18 +208,27 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
       if (!st.userAsked) loadUser();
       if (st.nog.state === 'idle') loadNogs();
       if (st.collection === 'unknown') checkCollection();
+      if (ctx.block) {
+        return { final: true, text: 'The map is not searching: ' + ctx.block + ' The rules are built from the map, so fix the inputs above the map first.' };
+      }
       if (ctx.loading) return { text: 'Waiting for the map search to finish...' };
       if (ctx.failed) {
         return { final: true, text: 'The map search failed' + (ctx.error ? ' (' + ctx.error + ')' : '') + '. Rules are built from the map data, ' +
           'so this tab waits for a search that succeeds. Change the time range or the inputs to run it again.' };
       }
-      if (!ctx.app || ctx.app === ALL) {
-        return { final: true, text: 'Choose one application in the Application list. A policy covers one application at a time.' };
+      var subj = subject(ctx), key = subj.key;
+      var cur = st.cache[key];
+      if (!cur) {
+        cur = st.cache[key] = { key: key, kind: subj.kind, app: subj.app, vrf: ctx.vrf, scopeKey: subj.scopeKey || '', label: subj.label,
+          policy: null, record: null, dirty: false, loaded: false, loading: false, kvError: '' };
+      }
+      // With All applications the tab offers the VRF policy first. Its draft loads meanwhile, so the button can say
+      // whether it opens a saved one.
+      if (subj.kind === 'scope' && !st.scopeOn[key]) {
+        if (!cur.loaded && !cur.loading) loadDraft(cur);
+        return { final: true, prompt: cur };
       }
       if (st.nog.state === 'loading') return { keep: true, text: 'Loading network object groups...' };
-      var key = core.draftKey(ctx.app, ctx.vrf);
-      var cur = st.cache[key];
-      if (!cur) cur = st.cache[key] = { key: key, app: ctx.app, vrf: ctx.vrf, policy: null, record: null, dirty: false, loaded: false, loading: false, kvError: '' };
       // A draft that could not be read is read again when you come back to it, in case the KV store is back. Not
       // while the tab is hidden, where every map update would read it again.
       if (st.visible && st.cur !== cur) retryFailed(cur);
@@ -229,6 +254,8 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
       st.stale = false;
       var r = current(true);
       if (r.final) st.pendingExport = null;
+      st.prompt = r.prompt || null;
+      if (r.prompt) { st.cur = null; return promptNotice(r.prompt); }
       if (r.cur) {
         st.cur = r.cur;
         // Rule ids repeat across applications and rebuilds, so a selection only lasts while the draft stays the same.
@@ -244,6 +271,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
     // Policy YAML on the map. The file is made inside the click when the draft is loaded, because browsers can block
     // a download that starts later. Otherwise the tab points to its Download YAML button once the rules are shown.
     function downloadYaml() {
+      openScope();
       var r = current(true);
       // A draft that could not be read is not replaced by fresh rules without a word: the tab shows why first.
       if (r.ready && !r.cur.kvError) {
@@ -254,6 +282,12 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
       } else if (!r.final) {
         st.pendingExport = 'yaml';
       }
+    }
+
+    // Policy YAML or PDF report on the map with All applications: you asked for the VRF policy, so it opens.
+    function openScope() {
+      var s = subject(getContext());
+      if (s.kind === 'scope') st.scopeOn[s.key] = true;
     }
 
     function hasUnsaved() {
@@ -298,6 +332,11 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
           earliest: p.source.earliest || '', latest: p.source.latest || '',
           doc: JSON.stringify(core.toDraftDoc(p))
         };
+        if (cur.kind === 'scope') {
+          rec.kind = 'scope';
+          rec.scope_key = cur.scopeKey;
+          rec.scope = (p.source.scope && p.source.scope.text) || 'every prefix';
+        }
         kv('POST', 'batch_save', [rec], function (err2) {
           st.saving = false;
           if (err2) {
@@ -324,7 +363,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         flash('Changes dropped. The rules follow the map again.', 'ok');
         return;
       }
-      if (!window.confirm('Delete the saved draft for ' + cur.app + ' and rebuild the rules from the map? It is deleted for every user.')) return;
+      if (!window.confirm('Delete the saved draft for ' + cur.label + ' and rebuild the rules from the map? It is deleted for every user.')) return;
       kv('DELETE', cur.key, null, function (err) {
         if (err && err.status !== 404) { flash('Could not delete the draft: ' + errText(err) + '.', 'err'); return; }
         cur.record = null;
@@ -359,6 +398,10 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
 
     function onClick(ev) {
       var t = ev.target.closest('[data-act]');
+      if (t && root.contains(t) && t.getAttribute('data-act') === 'buildscope') {
+        if (st.prompt) { st.scopeOn[st.prompt.key] = true; refresh(); }
+        return;
+      }
       if (!t || !root.contains(t) || !st.cur || !st.cur.policy) return;
       var act = t.getAttribute('data-act'), id = t.getAttribute('data-id');
       var p = st.cur.policy, i = id ? ruleIndex(id) : -1;
@@ -666,7 +709,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         info: ['Namespace ' + p.namespace + ' \u00b7 Labels ' + (labels || 'none'),
           plural(enabled, 'rule') + ' to export \u00b7 ' + plural(c.error, 'error') + ' \u00b7 ' + plural(c.warning, 'warning') + ' \u00b7 ' + plural(c.info, 'note'),
           draftState(cur),
-          'Rules built from flows seen ' + core.rangeText(p.source) + '.'],
+          'Rules built from flows seen ' + core.rangeText(p.source) + (p.source.scope ? ', inside the prefixes ' + p.source.scope.text : '') + '.'],
         notes: notes,
         checks: issues.map(function (x) {
           return { level: x.level, label: x.level === 'info' ? 'Note' : x.level === 'error' ? 'Error' : 'Warning',
@@ -684,34 +727,33 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
       else if (opts.notify) opts.notify(text);
     }
 
-    // The PDF report: the map on page 1, then this application's policy. With All applications, the map only.
+    // The PDF report: the map on page 1, then the policy: the application's, or with All applications the VRF policy.
     // The map image comes from the map (opts.mapReport); the file is made in the browser.
     function downloadReport() {
       var ctx = getContext();
       if (!opts.mapReport) return;
+      if (ctx.block) { say('The map is not searching: ' + ctx.block); return; }
       if (ctx.loading) { say('Wait for the map search to finish, then press PDF report.'); return; }
       if (ctx.failed) { say('The map search failed, so there is no map for the report. Change the time range or the inputs to run it again.'); return; }
       var model = null, note = '';
-      if (!ctx.app || ctx.app === ALL) {
-        note = 'The report has no policy, since the map shows all applications. Choose one application in the Application list to add its policy.';
-      } else {
-        var r = current(true);
-        if (!r.ready) { say('The policy is still loading. Press PDF report again in a moment.'); return; }
-        st.cur = r.cur;
-        model = reportModel(r.cur);
-      }
+      openScope();
+      var r = current(true);
+      if (!r.ready) { say('The policy is still loading. Press PDF report again in a moment.'); return; }
+      st.cur = r.cur;
+      model = reportModel(r.cur);
       opts.mapReport(function (err, map) {
         if (err) { say('The PDF report could not be made: ' + (err.message || err) + '.'); return; }
         var title = 'ADM report \u00b7 ' + map.app + ' \u00b7 ' + map.vrf;
         var bytes = pdf.report({
           title: title,
-          subtitle: 'Map data from ' + map.range + ' \u00b7 generated ' + localStamp(new Date()) + (st.user ? ' by ' + st.user : '') +
-            ' with Hypershield ADM ' + core.VERSION + '. The map is the 15 minute IPFIX summary plus DPU policy logs.',
+          subtitle: 'Map data from ' + map.range + (map.scope ? ' \u00b7 Prefixes: ' + map.scope : '') + ' \u00b7 generated ' +
+            localStamp(new Date()) + (st.user ? ' by ' + st.user : '') + ' with Hypershield ADM ' + core.VERSION +
+            '. The map is the IPFIX edge summary plus DPU policy logs over the whole time range.',
           footer: 'Hypershield ADM \u00b7 ' + map.app + ' \u00b7 ' + map.vrf,
           producer: 'Hypershield ADM ' + core.VERSION,
           date: new Date(),
           map: map.image,
-          mapNote: map.image ? '' : 'The map has no dependencies in this time range.',
+          mapNote: map.image ? '' : map.note || 'The map has no dependencies in this time range.',
           policy: model,
           policyNote: note
         });
@@ -720,11 +762,13 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
     }
 
     // Export > Print: draws the policy into the tab even while it is closed, so that one printout holds the map and
-    // the policy. Returns false when there is no policy to print (All applications, a search running or failed,
-    // or a draft still loading).
+    // the policy. Returns false when there is no policy to print (All applications before the VRF policy is opened,
+    // a search running or failed, or a draft still loading).
     function preparePrint() {
       var ctx = getContext();
-      if (ctx.loading || ctx.failed || !ctx.app || ctx.app === ALL) return false;
+      if (ctx.block || ctx.loading || ctx.failed) return false;
+      var s = subject(ctx);
+      if (s.kind === 'scope' && !st.scopeOn[s.key]) return false;
       var r = current(true);
       if (!r.ready) return false;
       st.cur = r.cur;
@@ -736,6 +780,18 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
 
     function notice(text) {
       root.innerHTML = '<div class="hsp-notice">' + esc(text) + '</div>';
+    }
+
+    // All applications: build (or open the saved) policy for the map's VRF and prefixes, or pick an application.
+    function promptNotice(cur) {
+      var ctx = st.ctx, saved = cur.record;
+      var range = core.rangeText({ from: ctx.from, to: ctx.to, earliest: ctx.earliest, latest: ctx.latest });
+      root.innerHTML = '<div class="hsp-notice hsp-prompt">' +
+        '<p>Build a policy from the VRF, prefixes and time range on the map, or choose one application in the Application list.</p>' +
+        '<p><button class="hsp-btn primary" data-act="buildscope">' + esc((saved ? 'Open the saved policy for ' : 'Build policy for ') + cur.label) +
+        '</button></p><p class="muted">' + (saved ? 'Saved ' + esc(fmtEpoch(saved.updated_at)) + (saved.updated_by ? ' by ' + esc(saved.updated_by) : '') + '. ' : '') +
+        'The policy covers every dependency on the map, from flows seen ' + esc(range) + '. Hosts outside any NOG are proposed as new NOGs: ' +
+        'one for hosts with the same dependencies, and one per /24 (/64 for IPv6) for the others.</p></div>';
     }
 
     // kind: proposed (to create), known (in the NOG lookup, or a proposed NOG created since), unknown.
@@ -938,7 +994,10 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         parts.push(cur.dirty ? 'Unsaved changes, not saved yet.' : 'Not saved. The rules follow the map data until you edit or save them.');
       }
       var others = Object.keys(st.cache).filter(function (k) { return st.cache[k] !== cur && st.cache[k].dirty; })
-        .map(function (k) { return st.cache[k].app + (st.cache[k].vrf && st.cache[k].vrf !== '*' ? ' (' + st.cache[k].vrf + ')' : ''); });
+        .map(function (k) {
+          var c = st.cache[k];
+          return c.kind === 'scope' ? c.label : c.app + (c.vrf && c.vrf !== '*' ? ' (' + c.vrf + ')' : '');
+        });
       if (others.length) parts.push('Also unsaved: ' + others.join(', ') + '.');
       return parts.join(' ');
     }
@@ -989,6 +1048,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         '.</span><button class="hsp-link" data-act="unignore">Show them again</button>' : '';
       var range = core.rangeText(p.source);
       var mapRange = core.rangeText({ from: ctx.from, to: ctx.to, earliest: ctx.earliest, latest: ctx.latest });
+      var builtScope = p.source.scope ? p.source.scope.text : '', mapScope = ctx.scope ? ctx.scope.text : '';
 
       var nsel = Object.keys(st.sel).filter(function (x) { return st.sel[x]; }).length;
       var head =
@@ -1011,8 +1071,13 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         '<button class="hsp-btn" data-act="discard"' + (!cur.record && !cur.dirty ? ' disabled' : '') + '>' +
         (cur.record ? 'Delete draft' : 'Discard changes') + '</button>' +
         '</div>' +
-        '<div class="hsp-state"><span>' + esc(draftState(cur)) + '</span> <span class="muted">Rules built from flows seen ' + esc(range) + '.' +
-        (range !== mapRange ? ' The map now shows ' + esc(mapRange) + '.' : '') + '</span>' + ignoredNote +
+        '<div class="hsp-state"><span>' + esc(draftState(cur)) + '</span> <span class="muted">' +
+        (p.kind === 'scope' ? 'Policy for every dependency in ' + esc(cur.label.replace(/, (source|destination) .*$/, '')) + '. ' : '') +
+        'Rules built from flows seen ' + esc(range) +
+        (builtScope ? ', inside the prefixes ' + esc(builtScope) : '') + '.' +
+        (range !== mapRange ? ' The map now shows ' + esc(mapRange) + '.' : '') +
+        (builtScope !== mapScope ? ' The map now shows ' + (mapScope ? 'the prefixes ' + esc(mapScope) : 'the whole VRF') + '.' : '') +
+        '</span>' + ignoredNote +
         '<span class="hsp-msg ' + (st.msg ? esc(st.msg.kind) : '') + '" role="status">' + (st.msg ? esc(st.msg.text) : '') + '</span></div>' +
         '</div>';
 
@@ -1022,7 +1087,8 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         '<th class="c-num">#</th><th class="c-on">On</th><th>Action</th><th>Consumer</th><th>Provider</th><th>Protocols and ports</th>' +
         '<th>Evidence</th><th>Checks</th><th class="c-act">Actions</th></tr></thead><tbody>' +
         (p.rules.length ? (st.view === 'grouped' ? rowsGrouped(p) : rowsUngrouped(p)) :
-          '<tr><td colspan="10" class="hsp-empty">No rules. The map has no dependencies for this application in the time range, or they were all removed.</td></tr>') +
+          '<tr><td colspan="10" class="hsp-empty">No rules. The map has no dependencies for this ' + (p.kind === 'scope' ? 'VRF and these prefixes' : 'application') +
+          ' in the time range, or they were all removed.</td></tr>') +
         '</tbody><tfoot><tr class="hsp-catchall" title="Hypershield denies traffic that matches no rule. This default rule cannot be removed, so the file has no catch-all rule (guide p.187).">' +
         '<td class="c-sel"></td><td class="c-num"></td><td class="c-on"></td><td><span class="hsp-pill deny">Deny</span></td>' +
         '<td class="c-ref"><span class="muted">Any</span></td><td class="c-ref"><span class="muted">Any</span></td>' +
@@ -1055,6 +1121,12 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
     }
 
     // ---------- rule editor ----------
+
+    // "Whole application" in the rule editor; a VRF policy has no application, so it has no such button.
+    function wholeBtn(side) {
+      if (st.cur.policy.kind === 'scope') return '';
+      return '<button class="hsp-btn small" data-m="whole" data-side="' + side + '" title="Add every NOG of ' + esc(st.ctx.app) + '">Whole application</button>';
+    }
 
     function appGroups() {
       var ctx = st.ctx, seen = dict(), out = [];
@@ -1100,10 +1172,8 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         '<div class="hsp-mrow"><label for="hsp-e-action">Action</label><select id="hsp-e-action" class="hsp-in">' +
         '<option value="allow">Allow</option><option value="deny">Deny</option></select>' +
         '<label class="hsp-chk"><input type="checkbox" id="hsp-e-enabled"> Include in the export</label></div>' +
-        '<div class="hsp-mrow"><label>Consumer</label><div class="hsp-chips" data-side="sources"></div>' +
-        '<button class="hsp-btn small" data-m="whole" data-side="sources" title="Add every NOG of ' + esc(st.ctx.app) + '">Whole application</button></div>' +
-        '<div class="hsp-mrow"><label>Provider</label><div class="hsp-chips" data-side="destinations"></div>' +
-        '<button class="hsp-btn small" data-m="whole" data-side="destinations" title="Add every NOG of ' + esc(st.ctx.app) + '">Whole application</button></div>' +
+        '<div class="hsp-mrow"><label>Consumer</label><div class="hsp-chips" data-side="sources"></div>' + wholeBtn('sources') + '</div>' +
+        '<div class="hsp-mrow"><label>Provider</label><div class="hsp-chips" data-side="destinations"></div>' + wholeBtn('destinations') + '</div>' +
         '<div class="hsp-mrow"><label for="hsp-e-ports">Protocols and ports</label><input id="hsp-e-ports" class="hsp-in grow" placeholder="TCP 80, 443; UDP 53; ICMP" spellcheck="false">' +
         '<label class="hsp-chk"><input type="checkbox" id="hsp-e-all"> All traffic</label></div>' +
         '<div class="hsp-hint">Each port becomes its own protoPorts entry. A short range such as TCP 8000-8010 is expanded, up to 64 ports.</div>' +
@@ -1245,6 +1315,8 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
       downloadYaml: downloadYaml,
       downloadReport: downloadReport,
       preparePrint: preparePrint,
+      // The NOG lookup once it is read (name -> entry), for the map's names of hosts outside NOGs; null before.
+      nogNames: function () { return st.nog.state === 'ok' ? st.nog.index : null; },
       // Opening the tab tries again what failed while it was closed: the NOG lookup and the draft.
       show: function () {
         st.visible = true;

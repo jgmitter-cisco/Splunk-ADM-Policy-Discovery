@@ -56,6 +56,11 @@ function readPdf(file) {
   };
 }
 
+// Picks an application on the map once the list holds it. The map opens on All applications.
+async function pickApp(page, app) {
+  await page.waitForSelector('.hsadm-app option[value="' + app + '"]', { state: 'attached', timeout: 15000 });
+  await page.selectOption('.hsadm-app', app);
+}
 async function rowCount(page) { return page.$$eval('.hsp-rules tbody tr[data-rule]', function (r) { return r.length; }); }
 async function text(page, sel) { return page.$eval(sel, function (e) { return e.textContent.replace(/\s+/g, ' ').trim(); }); }
 async function waitText(page, sel, re, timeout) {
@@ -75,11 +80,17 @@ async function main() {
   var dialogs = [];
   page.on('dialog', function (d) { dialogs.push(d.message()); d.accept(); });
 
-  await check('map renders for the busiest application', async function () {
+  await check('the map opens on All applications, and the list ranks applications by groups', async function () {
     await page.waitForSelector('svg.hsadm-svg', { timeout: 15000 });
-    var app = await page.$eval('.hsadm-app', function (s) { return s.value; });
-    eq(app, 'invoice', 'selected application');
-    return await text(page, '.hsadm-status');
+    var sel = await page.$eval('.hsadm-app', function (s) {
+      return { value: s.value, first: s.options[0].textContent, second: s.options[1].value };
+    });
+    eq(sel, { value: '__all__', first: 'All applications', second: 'invoice' }, 'application list');
+    ok(/policy for the map's VRF and prefixes/.test(await page.$eval('.hsadm-btn[data-dl="policy"]', function (b) { return b.title; })),
+      'Policy YAML offers the VRF policy');
+    var all = await text(page, '.hsadm-status');
+    await pickApp(page, 'invoice');
+    return all + '; invoice: ' + await text(page, '.hsadm-status');
   });
 
   await check('traffic inside a group is drawn as a loop (db replication, lb VRRP)', async function () {
@@ -115,6 +126,8 @@ async function main() {
     await dash.reload();
     await page.waitForSelector('svg.hsadm-svg', { timeout: 15000 });
     eq((await side()).shown, false, 'still hidden after a reload');
+    eq(await page.$eval('.hsadm-app', function (s) { return s.value; }), '__all__', 'All applications after a reload');
+    await pickApp(page, 'invoice');
     await page.evaluate(function () { document.querySelector('.hsadm-svg g.node').dispatchEvent(new MouseEvent('click', { bubbles: true })); });
     var back = await side();
     eq([back.shown, back.btn], [true, 'Hide details'], 'reopened by a click on a node');
@@ -185,9 +198,7 @@ async function main() {
     var body = JSON.parse(y.out)[0];
     eq([body.name, body.spec.rules.length], ['invoice-allow', 14], 'policy in the file');
     await page.click('.hsadm-tab[data-view="map"]');
-    await page.selectOption('.hsadm-app', '__all__');
-    ok(await page.$eval('.hsadm-btn[data-dl="policy"]', function (b) { return b.disabled; }), 'disabled for All applications');
-    await page.selectOption('.hsadm-app', 'invoice');
+    ok(/this application's policy/.test(await page.$eval('.hsadm-btn[data-dl="policy"]', function (b) { return b.title; })), 'title for one application');
   });
 
   await check('PDF report on the map downloads the map and the policy in one file', async function () {
@@ -210,14 +221,19 @@ async function main() {
     return f.pages + ' pages';
   });
 
-  await check('PDF report with All applications has the map and a note instead of a policy', async function () {
+  await check('PDF report with All applications has the map and the policy for the whole VRF', async function () {
     await page.selectOption('.hsadm-app', '__all__');
     var dl = await dash.download(function () { return page.click('.hsadm-btn[data-dl="pdf"]'); });
     await page.selectOption('.hsadm-app', 'invoice');
     ok(/^adm-report-all-prod-\d{8}-\d{4}\.pdf$/.test(dl.filename), 'file name: ' + dl.filename);
-    var f = readPdf(dl.path);
-    eq(f.pages, 1, 'one page');
-    ok(f.text().indexOf('The report has no policy, since the map shows all applications.') >= 0, 'the note');
+    var f = readPdf(dl.path), all = f.text().replace(/\s+/g, ' ');
+    ok(f.pages >= 4, 'pages ' + f.pages);
+    ok(f.text(1).indexOf('ADM report \u00b7 All applications \u00b7 VRF prod') >= 0, 'title');
+    ['Policy prod-allow', 'name: prod-allow', 'for every dependency on the map in VRF prod', 'prod-clients (new)'].forEach(function (t) {
+      ok(all.indexOf(t) >= 0, 'report text: ' + t);
+    });
+    eq(all.indexOf('The report has no policy'), -1, 'no note about a missing policy');
+    return f.pages + ' pages';
   });
 
   await check('Policy tab builds 14 rules with the expected checks', async function () {
@@ -513,6 +529,8 @@ async function main() {
 
   await check('reload reopens the saved draft and finds dependencies it does not allow', async function () {
     await dash.reload();
+    await waitText(page, '.hsadm-policy', /or choose one application in the Application list/, 15000);
+    await pickApp(page, 'invoice');
     await page.waitForSelector('.hsp-rules tbody tr[data-rule]', { timeout: 15000 });
     eq(await page.$eval('input[data-f="name"]', function (i) { return i.value; }), 'invoice-zero-trust', 'name');
     eq(await rowCount(page), 14, 'rows');
@@ -570,11 +588,25 @@ async function main() {
     await page.waitForFunction(function () { return document.querySelectorAll('.hsp-rules tbody tr[data-rule]').length === 14; });
   });
 
-  await check('All applications asks for one application', async function () {
+  await check('All applications offers the policy for the VRF, and an application overrides it', async function () {
     await page.selectOption('.hsadm-app', '__all__');
-    await waitText(page, '.hsp-notice', /Choose one application/);
+    await waitText(page, '.hsp-prompt', /Build a policy from the VRF, prefixes and time range on the map, or choose one application in the Application list\./);
+    eq(await text(page, '.hsp-prompt [data-act="buildscope"]'), 'Build policy for VRF prod', 'button');
+    await page.click('.hsp-prompt [data-act="buildscope"]');
+    await page.waitForFunction(function () { var i = document.querySelector('input[data-f="name"]'); return i && i.value === 'prod-allow'; });
+    ok(/^Not saved\..*Policy for every dependency in VRF prod\. Rules built from flows seen /.test(await text(page, '.hsp-state')), 'state line: ' + await text(page, '.hsp-state'));
+    eq(await page.$eval('input[data-f="labels"]', function (i) { return i.value; }), 'scope=prod, generated-by=hypershield-adm', 'labels');
+    // Every application's dependencies, billing's too, with sources that share a provider and ports in one rule.
+    var rulesText = await text(page, '.hsp-rules tbody');
+    ok(/billing-app/.test(rulesText) && /billing-db/.test(rulesText), 'billing in the VRF policy');
+    ok(/invoice-app-lb\s*invoice-app\s*invoice-db\s*corp-ntp/.test(rulesText), 'one NTP rule for three sources: ' + rulesText.slice(0, 200));
+    await page.selectOption('.hsadm-app', 'invoice');
+    await page.waitForFunction(function () { var i = document.querySelector('input[data-f="name"]'); return i && /invoice/.test(i.value); });
+    await page.selectOption('.hsadm-app', '__all__');
+    await page.waitForFunction(function () { var i = document.querySelector('input[data-f="name"]'); return i && i.value === 'prod-allow'; });
     await page.selectOption('.hsadm-app', 'invoice');
     await page.waitForSelector('.hsp-rules tbody tr[data-rule]');
+    return (await rowCount(page)) + ' invoice rules';
   });
 
   await check('KV store outage: drafts unavailable, rules still build, save reports the error', async function () {

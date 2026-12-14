@@ -68,6 +68,7 @@ function codes(checks, ruleId) {
 function mapFunctions(file) {
   var src = fs.readFileSync(path.join(W, file), 'utf8');
   var start = src.indexOf('var SVGNS'), end = src.indexOf('var SPL =');
+  if (end < 0) end = src.indexOf('var TABLE =');   // 1.2.0 builds the search text from the checked inputs
   assert.ok(start > 0 && end > start, 'found the declarations in ' + file);
   return new Function(src.slice(start, end) +
     '\nreturn { roleOf: roleOf, tierHint: tierHint, appOf: appOf, SINK_ROLE: SINK_ROLE, setMap: function (m) { appMap = m; } };')();
@@ -677,4 +678,357 @@ test('lookups passed as plain objects ignore Object.prototype members', function
   assert.equal(core.roleOf('constructor', {}), '');
   assert.equal(core.appOf('hasOwnProperty', 'nog', {}), 'hasOwnProperty');
   assert.equal(core.renameError(core.newPolicy({ app: 'x' }), {}, 'a', 'constructor'), '');
+});
+
+// ---------- prefix scope (Source and Destination prefixes on the map) ----------
+
+test('parseScope reads prefixes, single addresses and exclusions', function () {
+  var p = core.parseScope(' 10.20.0.0/16, !10.20.9.0/24 ;2001:DB8:60::/48  10.30.1.7 ');
+  assert.deepEqual(p.errors, []);
+  assert.deepEqual(p.notes, []);
+  assert.equal(p.spl, '10.20.0.0/16 2001:db8:60::/48 10.30.1.7/32 !10.20.9.0/24');
+  assert.equal(p.text, '10.20.0.0/16, 2001:db8:60::/48, 10.30.1.7/32 except 10.20.9.0/24');
+  assert.equal(core.parseScope('! 10.9.0.0/16').spl, '!10.9.0.0/16');
+  assert.equal(core.parseScope('! 10.9.0.0/16').text, 'any except 10.9.0.0/16');
+  ['', '   ', '*', 'any', 'ANY', ' , ; '].forEach(function (t) {
+    var e = core.parseScope(t);
+    assert.deepEqual([e.spl, e.text, e.errors.length, e.notes.length], ['*', 'any', 0, 0], JSON.stringify(t));
+  });
+});
+
+test('parseScope says how it read an entry and which entries add nothing', function () {
+  var p = core.parseScope('10.20.2.21/16 10.20.4.0/24 10.20.0.0/16 10.20.0.0/16');
+  assert.equal(p.spl, '10.20.0.0/16');
+  assert.deepEqual(p.notes, ['"10.20.2.21/16" is read as 10.20.0.0/16.', '10.20.4.0/24 is inside 10.20.0.0/16, so it adds nothing.']);
+  assert.deepEqual(core.parseScope('10.1.0.0/16 !10.30.0.0/16').notes, ['!10.30.0.0/16 is outside the other entries, so it changes nothing.']);
+  assert.deepEqual(core.parseScope('!10.1.0.0/16 !10.1.2.0/24').notes, ['!10.1.2.0/24 is inside !10.1.0.0/16, so it adds nothing.']);
+});
+
+test('parseScope rejects what is not a prefix', function () {
+  function err(t) { return core.parseScope(t).errors; }
+  assert.deepEqual(err('10.1.0.0/33'), ['"10.1.0.0/33" has a prefix length that does not fit: use /0 to /32.']);
+  assert.deepEqual(err('2001:db8::/129'), ['"2001:db8::/129" has a prefix length that does not fit: use /0 to /128.']);
+  assert.deepEqual(err('10.1.0.0/x'), ['"10.1.0.0/x" has a prefix length that does not fit: use /0 to /32.']);
+  assert.deepEqual(err('web01'), ['"web01" is not an IPv4 or IPv6 address or prefix.']);
+  assert.deepEqual(err('fe80::1%eth0'), ['"fe80::1%eth0" is not an IPv4 or IPv6 address or prefix.']);
+  assert.deepEqual(err('10.1.1'), ['"10.1.1" is not an IPv4 or IPv6 address or prefix.']);
+  assert.deepEqual(err('!'), ['"!" needs a prefix right after it, such as !10.20.9.0/24.']);
+  assert.deepEqual(err('10.1.0.0/16 !10.0.0.0/8'), ['The ! entries leave out every address of the other entries, so nothing would match.']);
+  assert.deepEqual(err('"10.1.0.0/16") | delete'), ['""10.1.0.0/16")" is not an IPv4 or IPv6 address or prefix.',
+    '"|" is not an IPv4 or IPv6 address or prefix.', '"delete" is not an IPv4 or IPv6 address or prefix.']);
+  var many = []; for (var i = 0; i < 101; i++) many.push('10.0.' + i + '.0/24');
+  assert.deepEqual(err(many.join(' ')), ['101 entries. Use at most 100 in one field.']);
+  assert.equal(core.parseScope(many.slice(0, 100).join(' ')).errors.length, 0);
+  // A long entry is shortened in the message.
+  assert.match(err('x'.repeat(60))[0], /^"x{37}\.\.\." is not/);
+});
+
+test('scopeOf names the field with the problem; the direction counts only with prefixes', function () {
+  var s = core.scopeOf('10.20.0.0/16', '', 'both');
+  assert.deepEqual([s.active, s.dir, s.error, s.key, s.text], [true, 'both', '', '10.20.0.0/16|*|both',
+    'source 10.20.0.0/16, destination any, both directions']);
+  var off = core.scopeOf('', ' ', 'both');
+  assert.deepEqual([off.active, off.dir, off.key, off.text], [false, 'one', '*|*|one', '']);
+  assert.equal(core.scopeOf('', '10.1.0.0/33', 'one').error, 'Destination prefixes: "10.1.0.0/33" has a prefix length that does not fit: use /0 to /32.');
+  assert.equal(core.scopeOf('bad', 'worse', 'one').error, 'Source prefixes: "bad" is not an IPv4 or IPv6 address or prefix.');
+  assert.deepEqual(core.scopeOf('10.20.2.21/16', '', 'x').notes, ['Source prefixes: "10.20.2.21/16" is read as 10.20.0.0/16.']);
+  assert.equal(core.scopeOf('10.20.0.0/16', '', 'sideways').dir, 'one');
+  assert.equal(core.scopeText({ from: '*', to: '10.30.0.0/16 !10.30.9.0/24', dir: 'one' }),
+    'source any, destination 10.30.0.0/16 except 10.30.9.0/24');
+  assert.equal(core.scopeText({ from: '*', to: '*', dir: 'both' }), '');
+});
+
+test('scopeMatch keeps the same rows as the hs_adm_scope macro on Splunk 10.6.2.5', function () {
+  var px = JSON.parse(fs.readFileSync(path.join(W, 'test/fixtures/scope_parity.json'), 'utf8'));
+  var kept = {}, rows = 0, agree = 0;
+  px.keptIds.forEach(function (id) { kept[id] = true; });
+  px.scopes.forEach(function (sc, si) {
+    var s = core.scopeOf(sc[0], sc[1], sc[2]);
+    assert.equal(s.error, '', 'scope ' + si);
+    px.ips.forEach(function (a, i) {
+      px.ips.forEach(function (b, j) {
+        if ((i + j + si) % 3 !== 0) return;
+        var id = rows++;
+        assert.equal(core.scopeMatch(s, a, b), !!kept[id], 'row ' + id + ': ' + a + ' > ' + b + ' in ' + JSON.stringify(sc));
+        agree++;
+      });
+    });
+  });
+  assert.equal(rows, px.rows);
+  assert.equal(agree, 733);
+  assert.equal(px.keptIds.length, 313);
+});
+
+test('pairsCall writes the macro call and refuses anything that could change the search', function () {
+  var s = core.scopeOf('10.20.0.0/16 !10.20.9.0/24', '2001:db8::/32', 'both');
+  assert.equal(core.pairsCall('prod', s), '`hs_adm_pairs("prod", "10.20.0.0/16 !10.20.9.0/24", "2001:db8::/32", "both")`');
+  assert.equal(core.pairsCall('*', core.scopeOf('', '', 'both')), '`hs_adm_pairs("*", "*", "*", "one")`');
+  assert.equal(core.pairsCall('vrf-100_a.b:c/d@e+f', null), '`hs_adm_pairs("vrf-100_a.b:c/d@e+f", "*", "*", "one")`');
+  ['x")` | eval hs_probe=1 | `hs_adm_pairs("x', 'a b', 'a"b', 'a`b', 'a$b$', 'a|b', 'a\\b', '', 'prod*', 'x'.repeat(65), 'a\nb']
+    .forEach(function (v) {
+      assert.equal(core.pairsCall(v, null), null, JSON.stringify(v));
+      assert.match(core.vrfError(v), /has characters the map does not search for/);
+    });
+  assert.equal(core.vrfError('prod'), '');
+  assert.equal(core.pairsCall('prod', core.scopeOf('10.1.0.0/33', '', 'one')), null);
+});
+
+test('the map, the core and the macros check VRF names and prefix lists the same way', function () {
+  var mapSrc = fs.readFileSync(path.join(W, 'hypershield_adm/appserver/static/hs_adm_map.js'), 'utf8');
+  var m = /var VRF_RE = (\/.+\/);/.exec(mapSrc);
+  assert.ok(m, 'VRF_RE in hs_adm_map.js');
+  assert.equal(m[1], String(core.VRF_RE));
+  var conf = fs.readFileSync(path.join(W, 'hypershield_adm/default/macros.conf'), 'utf8');
+  var vconf = /\[hs_adm_pairs\(4\)\][\s\S]*?validation = match\(v, "([^"]+)"\)/.exec(conf);
+  var sconf = /\[hs_adm_scope\(3\)\][\s\S]*?validation = match\(src_prefixes, "([^"]+)"\) AND match\(dst_prefixes, "([^"]+)"\)/.exec(conf);
+  assert.ok(vconf && sconf, 'validation settings in macros.conf');
+  assert.equal(sconf[1], sconf[2]);
+  var vre = new RegExp(vconf[1]), sre = new RegExp(sconf[1]);
+  ['prod', '*', 'vrf-1', 'a.b:c/d@e+f_g', 'x'.repeat(64), 'x'.repeat(65), 'a b', 'a"b', 'a`b', '', 'prod*', 'a|b']
+    .forEach(function (v) { assert.equal(vre.test(v), core.VRF_RE.test(v), JSON.stringify(v)); });
+  ['10.20.0.0/16 !10.20.9.0/24', '*', '2001:db8::/32 ::/0', '10.1.0.0/16") | delete', 'a`b', '$x$']
+    .forEach(function (t) { assert.equal(sre.test(t), /^[0-9A-Fa-f.:\/! *]{1,8000}$/.test(t), JSON.stringify(t)); });
+  // Every list the core writes passes the macro's check.
+  ['10.20.0.0/16, !10.20.9.0/24', '2001:DB8:60::/48 ::ffff:10.1.2.3', '', '0.0.0.0/0 !127.0.0.0/8'].forEach(function (t) {
+    assert.ok(sre.test(core.parseScope(t).spl), t);
+  });
+});
+
+test('a policy built from a scoped map keeps its prefixes, warns, and names them in the YAML header', function () {
+  var s = core.scopeOf('10.20.0.0/16', '', 'both');
+  var p = build({ scope: s });
+  assert.deepEqual(p.source.scope, { from: '10.20.0.0/16', to: '*', dir: 'both', text: 'source 10.20.0.0/16, destination any, both directions' });
+  var c = core.validate(p, { nogIndex: IDX });
+  var w = c.issues.filter(function (i) { return i.code === 'scope'; });
+  assert.equal(w.length, 1);
+  assert.equal(w[0].level, 'warning');
+  assert.match(w[0].text, /^The map was limited to prefixes \(source 10\.20\.0\.0\/16, destination any, both directions\)/);
+  var head = core.headerComments(p, 'policy', IDX);
+  assert.ok(head.indexOf('Only flows inside the map prefixes: source 10.20.0.0/16, destination any, both directions.') > 0);
+  var yaml = core.toYaml(core.toRestBody(p), head);
+  assert.match(yaml, /^# Only flows inside the map prefixes: source 10\.20\.0\.0\/16, destination any, both directions\.$/m);
+  yamlParse(yaml);
+  // The draft keeps the scope, and a damaged one is dropped.
+  var back = core.fromDraftDoc(JSON.stringify(core.toDraftDoc(p)));
+  assert.deepEqual(back.source.scope, p.source.scope);
+  var doc = core.toDraftDoc(p);
+  doc.source.scope = { from: '10.1.0.0/16") | delete', to: '*', dir: 'both', text: 'x' };
+  assert.equal(core.fromDraftDoc(doc).source.scope, null);
+  doc.source.scope = { from: '*', to: '*', dir: 'one' };
+  assert.equal(core.fromDraftDoc(doc).source.scope, null);
+  // Without a scope nothing changes.
+  var q = build();
+  assert.equal(q.source.scope, null);
+  assert.equal(core.validate(q, { nogIndex: IDX }).issues.filter(function (i) { return i.code === 'scope'; }).length, 0);
+  assert.ok(!/map prefixes/.test(core.headerComments(q, 'policy', IDX).join(' ')));
+  assert.match(core.validate(q, { nogIndex: IDX, truncated: true }).issues.filter(function (i) { return i.code === 'truncated'; })[0].text,
+    /stopped at its 5,000-row limit, so some dependencies may be missing\. Raise the Row limit on the map, pick a VRF, narrow the prefixes or shorten the time range\.$/);
+});
+
+test('the map search gets exactly one "search" in front of the macro', function () {
+  // Splunk puts "search" in front of a search that does not start with a pipe. A second "search" in the macro would
+  // be read as a word to find, which the policy log events do not hold (seen on Splunk 10.6.2.5: the map lost every
+  // policy-log-only dependency). So the macro starts with its first search terms, and the map adds no pipe.
+  var conf = fs.readFileSync(path.join(W, 'hypershield_adm/default/macros.conf'), 'utf8');
+  var def = /\[hs_adm_pairs\(4\)\][\s\S]*?\ndefinition = (.*)/.exec(conf)[1];
+  assert.ok(/^\(`hs_adm_summary_index` vrf_name="\$v\$"\) OR \(`hs_adm_policy_logs` src_vrf="\$v\$"\)/.test(def), def);
+  assert.equal(/\[hs_adm_pairs\(1\)\][\s\S]*?\ndefinition = (.*)/.exec(conf)[1], '`hs_adm_pairs("$v$", "*", "*", "one")`');
+  var call = core.pairsCall('prod', core.scopeOf('10.20.0.0/16', '', 'one'));
+  assert.equal(call.charAt(0), '`');
+  var mapSrc = fs.readFileSync(path.join(W, 'hypershield_adm/appserver/static/hs_adm_map.js'), 'utf8');
+  assert.ok(/q\.spl = call \+ TABLE \+ q\.rowLimit;/.test(mapSrc) && /q\.spl = '`hs_adm_pairs\("' \+ vrf/.test(mapSrc), 'the map search starts with the macro');
+});
+
+test('the Row limit choices are the same in the view, the map and the core, and reach the policy checks', function () {
+  var view = fs.readFileSync(path.join(W, 'hypershield_adm/default/data/ui/views/hs_adm_map.xml'), 'utf8');
+  var input = /<input type="dropdown" token="row_limit"[^>]*>([\s\S]*?)<\/input>/.exec(view);
+  assert.ok(input, 'row_limit input in the view');
+  var choices = [], m, re = /<choice value="(\d+)">([\d,]+)<\/choice>/g;
+  while ((m = re.exec(input[1]))) {
+    choices.push(+m[1]);
+    assert.equal(m[2], (+m[1]).toLocaleString('en-US'), 'label of ' + m[1]);
+  }
+  assert.deepEqual(choices, core.ROW_LIMITS);
+  assert.equal(+/<default>(\d+)<\/default>/.exec(input[1])[1], core.ROW_LIMIT);
+  assert.ok(/<showClearButton>false<\/showClearButton>/.test(input[1]), 'the list cannot be cleared');
+  var mapSrc = fs.readFileSync(path.join(W, 'hypershield_adm/appserver/static/hs_adm_map.js'), 'utf8');
+  assert.equal(/var ROW_LIMITS = (\[[\d, ]+\]);/.exec(mapSrc)[1], JSON.stringify(core.ROW_LIMITS).replace(/,/g, ', '));
+  assert.equal(+/var ROW_LIMIT = (\d+);/.exec(mapSrc)[1], core.ROW_LIMIT);
+  // Splunk's REST API returns at most 50,000 rows ([restapi] maxresultrows), so no choice goes higher.
+  assert.equal(Math.max.apply(null, core.ROW_LIMITS), 50000);
+  [[10000, 10000], ['25000', 25000], [50000, 50000], [123, 5000], [undefined, 5000], ['5000 | x', 5000], [60000, 5000]]
+    .forEach(function (c) { assert.equal(core.rowLimitOf(c[0]), c[1], JSON.stringify(c[0])); });
+  function truncText(p) { return core.validate(p, { nogIndex: IDX, truncated: true }).issues.filter(function (i) { return i.code === 'truncated'; })[0].text; }
+  var p = build({ rowLimit: 25000, truncated: true });
+  assert.equal(p.source.rowLimit, 25000);
+  assert.equal(truncText(p), 'The map search stopped at its 25,000-row limit, so some dependencies may be missing. ' +
+    'Raise the Row limit on the map, pick a VRF, narrow the prefixes or shorten the time range.');
+  assert.equal(truncText(build({ rowLimit: 50000, truncated: true })), 'The map search stopped at its 50,000-row limit, so some dependencies may be ' +
+    'missing. Pick a VRF, narrow the prefixes or shorten the time range.');
+  // A draft keeps its row limit; a draft saved before it existed, or a damaged value, reads as 5,000.
+  assert.equal(core.fromDraftDoc(JSON.stringify(core.toDraftDoc(p))).source.rowLimit, 25000);
+  var doc = core.toDraftDoc(p);
+  delete doc.source.rowLimit;
+  assert.equal(core.fromDraftDoc(doc).source.rowLimit, 5000);
+  doc.source.rowLimit = '25000") | delete';
+  assert.equal(core.fromDraftDoc(doc).source.rowLimit, 5000);
+});
+
+test('the map waits for Submit: the view has the button and the search reads submitted tokens', function () {
+  // A search manager reads the default tokens unless told otherwise, and those change before Submit is pressed.
+  var view = fs.readFileSync(path.join(W, 'hypershield_adm/default/data/ui/views/hs_adm_map.xml'), 'utf8');
+  assert.ok(/<fieldset submitButton="true" autoRun="true">/.test(view), 'Submit button, and one search when the page opens');
+  assert.ok(!/searchWhenChanged="true"/.test(view), 'no input searches on its own');
+  var mapSrc = fs.readFileSync(path.join(W, 'hypershield_adm/appserver/static/hs_adm_map.js'), 'utf8');
+  assert.ok(/\}, \{ tokens: true, tokenNamespace: 'submitted' \}\);/.test(mapSrc), 'the map search reads the submitted tokens');
+  assert.ok(/function tokenModel\(\) \{ return mvc\.Components\.getInstance\('submitted'\)/.test(mapSrc), 'the inputs are read after Submit');
+});
+
+// ---------- 1.2.0: a policy for the map's VRF and prefixes, and hosts outside NOGs grouped by subnet ----------
+
+function scopedRows(s) {
+  return M.rows.filter(function (r) { return core.scopeMatch(s, r.client, r.server); });
+}
+function buildScope(fromText, toText, dir, extra) {
+  var s = core.scopeOf(fromText, toText, dir);
+  var o = { kind: 'scope', scope: s, vrf: 'prod', appMap: M.appMap, knownNames: KNOWN, now: '2026-12-04T14:05:00.000Z',
+    from: '2026-11-27T14:00:00.000+00:00', to: '2026-12-04T14:00:00.000+00:00' };
+  Object.keys(extra || {}).forEach(function (k) { o[k] = extra[k]; });
+  return core.buildPolicy(scopedRows(s), o);
+}
+
+test('scopeBase names a VRF policy after the VRF and the first prefix', function () {
+  function b(vrf, from, to, dir) { return core.scopeBase(vrf, core.scopeOf(from || '', to || '', dir || 'one')); }
+  assert.equal(b('prod'), 'prod');
+  assert.equal(b('*'), 'all-vrfs');
+  assert.equal(b('prod', '10.20.0.0/16'), 'prod-10-20-0-0-16');
+  assert.equal(b('prod', '', '10.30.1.0/24'), 'prod-10-30-1-0-24');
+  assert.equal(b('prod', '10.20.0.0/16 10.21.0.0/16', '10.30.1.0/24'), 'prod-10-20-0-0-16-and-2-more');
+  assert.equal(b('prod', '!10.20.9.0/24'), 'prod-not-10-20-9-0-24');
+  assert.equal(b('Prod_East', '2001:DB8::/48'), 'prod-east-2001-db8-48');
+  assert.ok(b('v'.repeat(64), '10.20.0.0/16').length <= 50);
+  // A saved scope (the macro lists) gives the same name as the inputs.
+  assert.equal(core.scopeBase('prod', { from: '10.20.0.0/16', to: '*', dir: 'both' }), 'prod-10-20-0-0-16');
+});
+
+test('draft keys of VRF policies differ per VRF and prefix set, and stay the same for the same inputs', function () {
+  // FNV-1a test vectors for the first hash (http://www.isthe.com/chongo/tech/comp/fnv/).
+  assert.equal(core.hash64('a').slice(0, 8), 'e40c292c');
+  assert.equal(core.hash64('foobar').slice(0, 8), 'bf9cf968');
+  var k1 = core.scopeDraftKey('prod', core.scopeOf('10.20.0.0/16', '', 'both'));
+  assert.match(k1, /^s\.prod\.[0-9a-f]{16}$/);
+  assert.equal(core.scopeDraftKey('prod', core.scopeOf('10.20.0.0/16', 'any', 'both')), k1);
+  assert.equal(core.scopeDraftKey('prod', { from: '10.20.0.0/16', to: '*', dir: 'both' }), k1);
+  assert.notEqual(core.scopeDraftKey('prod', core.scopeOf('10.20.0.0/16', '', 'one')), k1);
+  assert.notEqual(core.scopeDraftKey('blue', core.scopeOf('10.20.0.0/16', '', 'both')), k1);
+  assert.equal(core.scopeKeyOf(core.scopeOf('', '', 'both')), '*|*|one');
+  assert.notEqual(core.scopeDraftKey('prod', null), core.draftKey('prod', 'prod'));
+});
+
+test('a policy for a VRF and prefixes covers every dependency inside them, whatever the application', function () {
+  var p = buildScope('10.20.0.0/16', '', 'both');
+  assert.equal(p.kind, 'scope');
+  assert.equal(p.app, '');
+  assert.equal(p.base, 'prod-10-20-0-0-16');
+  assert.equal(p.name, 'prod-10-20-0-0-16-allow');
+  assert.deepEqual(p.labels, [['scope', 'prod-10-20-0-0-16'], ['generated-by', 'hypershield-adm']]);
+  assert.equal(core.subjectText(p), 'VRF prod, source 10.20.0.0/16, destination any, both directions');
+  // Every allowed dependency of the scoped rows is in a rule, billing's too.
+  var names = {};
+  p.rules.forEach(function (r) { r.sources.concat(r.destinations).forEach(function (n) { names[n] = 1; }); });
+  ['invoice-app', 'invoice-db', 'corp-dns'].forEach(function (n) { assert.ok(names[n], n); });
+  var appRules = build({ scope: core.scopeOf('10.20.0.0/16', '', 'both') }).rules.length;
+  assert.ok(p.rules.length >= 1 && p.rules.length <= appRules + 10, p.rules.length + ' rules');
+  // Proposed NOGs start with the scope's name.
+  p.nogs.forEach(function (g) { assert.ok(g.name.indexOf('prod-10-20-0-0-16-') === 0, g.name); });
+  // No coverage gap: a fresh build from the same rows leaves nothing uncovered.
+  var d = core.deriveRules(scopedRows(core.scopeOf('10.20.0.0/16', '', 'both')), { scope: core.scopeOf('10.20.0.0/16', '', 'both'),
+    base: p.base, appMap: M.appMap, knownNames: KNOWN });
+  assert.deepEqual(core.uncovered(p, d, { nogIndex: IDX }), []);
+  // The checks do not warn that the map was limited to prefixes: the prefixes are what this policy is for.
+  var c = core.validate(p, { nogIndex: IDX });
+  assert.equal(c.issues.filter(function (i) { return i.code === 'scope'; }).length, 0);
+  assert.equal(c.counts.error, 0, JSON.stringify(c.issues.filter(function (i) { return i.level === 'error'; })));
+  // YAML header and REST body.
+  var head = core.headerComments(p, 'policy', IDX);
+  assert.ok(head[1].indexOf('Built by Hypershield ADM ' + core.VERSION + ' for every dependency on the map in VRF prod, from flows seen ') === 0, head[1]);
+  assert.ok(head.indexOf('Only flows inside the map prefixes: source 10.20.0.0/16, destination any, both directions.') > 0);
+  var body = core.toRestBody(p);
+  assert.deepEqual(body.labels, { scope: 'prod-10-20-0-0-16', 'generated-by': 'hypershield-adm' });
+  assert.ok(schema('policy', body).ok);
+  yamlParse(core.toYaml(body, head));
+  // No Setup override lines: there is no application to keep the groups with.
+  assert.deepEqual(core.overrideLines(p), []);
+  // The draft keeps what the policy is for.
+  var back = core.fromDraftDoc(JSON.stringify(core.toDraftDoc(p)));
+  assert.equal(back.kind, 'scope');
+  assert.equal(back.base, 'prod-10-20-0-0-16');
+  assert.equal(back.app, '');
+  assert.deepEqual(back.source.scope, p.source.scope);
+  // An application policy keeps its kind and labels.
+  var a = build();
+  assert.equal(a.kind, 'app');
+  assert.equal(core.fromDraftDoc(core.toDraftDoc(a)).kind, 'app');
+  var old = core.toDraftDoc(a);
+  delete old.kind;
+  assert.equal(core.fromDraftDoc(old).kind, 'app', 'a draft saved before 1.2.0');
+});
+
+test('a policy for a whole VRF has no "own" hosts: groups follow the direction of their traffic', function () {
+  var p = buildScope('', '', 'one');
+  assert.equal(p.name, 'prod-allow');
+  assert.equal(p.source.scope, null);
+  p.nogs.forEach(function (g) { assert.notEqual(g.category, 'member', g.name); });
+  var byName = {};
+  p.nogs.forEach(function (g) { byName[g.name] = g; });
+  assert.equal(byName['prod-clients'].hosts.map(function (h) { return h.ip; }).join(','), '10.30.1.77,10.30.1.78');
+  assert.equal(byName['prod-clients'].kind, 'same');
+  assert.equal(byName['prod-internet'].category, 'internet');
+  assert.match(byName['prod-clients'].description, /^Hosts outside any NOG that only open connections in VRF prod: 10\.30\.1\.77, 10\.30\.1\.78\./);
+  // Sources that call the same provider on the same ports share one rule.
+  var dns = p.rules.filter(function (r) { return r.destinations.join() === 'corp-dns'; });
+  assert.equal(dns.length, 1, JSON.stringify(summary(dns)));
+  assert.ok(dns[0].sources.length > 1, dns[0].sources.join(','));
+});
+
+test('hosts outside NOGs with different dependencies share one proposed NOG per /24 or /64', function () {
+  function row(c, s, port, ck, sk) {
+    return core.normalizeRow({ vrf_name: 'lab', client: c, client_app: c, client_kind: ck || 'ip', client_name: '', server: s, server_app: s,
+      server_kind: sk || 'ip', server_name: '', server_port: String(port), proto: 'TCP', flows: '1', bytes: '10', deny: '0', seen: 'ipfix' }, {});
+  }
+  var rows = [
+    row('10.71.5.1', '10.9.9.1', 443), row('10.71.5.2', '10.9.9.2', 22), row('10.71.5.3', '10.9.9.3', 3306),
+    row('10.71.6.1', '10.9.9.1', 8443),
+    row('10.72.0.1', '10.9.9.1', 80), row('10.72.0.2', '10.9.9.1', 80),
+    row('2001:db8:1:2::10', '2001:db8:9::1', 443), row('2001:db8:1:2::11', '2001:db8:9::2', 443)
+  ];
+  var d = core.deriveRules(rows, { scope: null, base: 'lab', vrf: 'lab' });
+  var kinds = {};
+  d.groups.forEach(function (g) { kinds[g.name] = [g.kind, g.cidr || '', g.hosts.map(function (h) { return h.ip; }).join(',')]; });
+  assert.deepEqual(kinds['lab-10-71-5-0-24'], ['net', '10.71.5.0/24', '10.71.5.1,10.71.5.2,10.71.5.3']);
+  assert.deepEqual(kinds['lab-clients'], ['same', '', '10.72.0.1,10.72.0.2']);
+  assert.deepEqual(kinds['lab-2001-db8-1-2-64'], ['net', '2001:db8:1:2::/64', '2001:db8:1:2::10,2001:db8:1:2::11']);
+  // A host alone in its /24 keeps its own group, and the servers 10.9.9.1-3 (one /24, each with its own clients) share one.
+  var single = d.groups.filter(function (g) { return g.hosts.length === 1 && g.hosts[0].ip === '10.71.6.1'; })[0];
+  assert.equal(single.kind, 'one');
+  assert.deepEqual(kinds['lab-10-9-9-0-24'], ['net', '10.9.9.0/24', '10.9.9.1,10.9.9.2,10.9.9.3']);
+  assert.match(d.groups.filter(function (g) { return g.name === 'lab-10-71-5-0-24'; })[0].description,
+    /^Hosts outside any NOG in 10\.71\.5\.0\/24 in VRF lab whose dependencies differ: 10\.71\.5\.1, 10\.71\.5\.2, 10\.71\.5\.3\. Every rule for this group covers all of them\./);
+  // The rules use the subnet group: one rule per provider, so each host may now reach what the others reached.
+  assert.ok(d.rules.some(function (r) { return r.sources.join() === 'lab-10-71-5-0-24' && r.destinations.join() === 'lab-10-9-9-0-24'; }));
+  // The checks say so, and a saved draft keeps the kind and the subnet.
+  var p = core.newPolicy({ kind: 'scope', vrf: 'lab', base: 'lab' });
+  p.rules = d.rules; p.nogs = d.nogs;
+  var c = core.validate(p, { nogIndex: {} });
+  var net = c.issues.filter(function (i) { return i.code === 'netgroup'; });
+  assert.equal(net.length, 1);
+  assert.match(net[0].text, /lab-10-71-5-0-24 \(10\.71\.5\.0\/24, 3 hosts\)/);
+  var back = core.fromDraftDoc(core.toDraftDoc(p));
+  var g = back.nogs.filter(function (x) { return x.name === 'lab-10-71-5-0-24'; })[0];
+  assert.deepEqual([g.kind, g.cidr], ['net', '10.71.5.0/24']);
+  var doc = core.toDraftDoc(p);
+  doc.nogs.forEach(function (x) { if (x.kind === 'net') x.cidr = '10.71.5.0/24") | delete'; });
+  assert.ok(core.fromDraftDoc(doc).nogs.every(function (x) { return x.kind !== 'net' && !x.cidr; }), 'a damaged subnet is dropped');
+  // Proposed NOG bodies pass the schema.
+  core.toNogBodies(p, {}).forEach(function (b) { assert.ok(schema('nog', b).ok, b.name); });
 });

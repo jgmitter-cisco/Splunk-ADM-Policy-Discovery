@@ -10,6 +10,10 @@
 .hsp-notice { padding: 48px 20px; text-align: center; color: #9aa4af; background: #11171d; border-radius: 8px; }
 .hsp-notice.err { color: #ffd7d7; background: #3a1616; border: 1px solid #8e2a2a; }
 .hsp-notice .hsp-btn { margin-left: 8px; }
+/* All applications: the offer to build the policy for the map's VRF and prefixes. */
+.hsp-prompt p { margin: 0 auto 14px; max-width: 760px; }
+.hsp-prompt p:last-child { margin-bottom: 0; }
+.hsp-prompt .hsp-btn { margin-left: 0; white-space: normal; max-width: 100%; }
 /* Names come from the data and can be long with no spaces: let text wrap anywhere instead of widening the page. */
 .hsp-notice, .hsp-banner, .hsp-state, .hsp-issues li, .hsp-sec p, .hsp-ovl, .hsp .c-ev, .hsp .c-hosts, .hsp-merr { overflow-wrap: anywhere; word-break: break-word; }
 

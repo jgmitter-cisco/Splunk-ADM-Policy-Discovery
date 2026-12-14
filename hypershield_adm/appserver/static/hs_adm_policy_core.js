@@ -13,8 +13,9 @@
 }(this, function () {
   'use strict';
 
-  var VERSION = '1.1.0';
-  var ROW_LIMIT = 5000;            // the map search ends with | head 5000
+  var VERSION = '1.2.0';
+  var ROW_LIMIT = 5000;            // the map's default Row limit: its search ends with | head <row limit>
+  var ROW_LIMITS = [5000, 10000, 25000, 50000]; // the Row limit choices; Splunk's REST API returns at most 50,000 rows
   var MAX_RULES_WARN = 1000;       // guide p.167: "Single policy exceeds 1K/4K limit"
   var MAX_RULES = 4096;
   var MAX_BYTES = 1.5 * 1024 * 1024; // guide p.177: keep each object below 1.5 MB
@@ -195,6 +196,196 @@
     return true;
   }
 
+  // ---------- prefix scope: the Source prefixes and Destination prefixes fields on the map ----------
+
+  var SCOPE_MAX = 100;   // entries per field
+  // The characters the hs_adm_scope macro accepts in a prefix list. Its validation setting checks the same set.
+  var SCOPE_SPL_RE = /^[0-9A-Fa-f.:\/! *]*$/;
+  // VRF names the map puts into its search: the hs_adm_pairs(4) macro checks the same set. hs_adm_map.js keeps a
+  // copy for when this file does not load; test/unit/core.test.js keeps the two identical.
+  var VRF_RE = /^(\*|[A-Za-z0-9_.:\/@+-]{1,64})$/;
+
+  function quoted(s) {
+    s = String(s);
+    return '"' + (s.length > 40 ? s.slice(0, 37) + '...' : s) + '"';
+  }
+
+  // One prefix field: CIDRs or single addresses, IPv4 or IPv6, separated by commas, semicolons or spaces. An entry
+  // with ! in front leaves that range out. * or "any" alone means any address. Returns:
+  //   include, exclude  parsed CIDRs, host bits cleared, without duplicates or entries inside another entry
+  //   spl               the list for the hs_adm_scope macro, such as "10.20.0.0/16 !10.20.9.0/24", or * for any
+  //   text              the list for people, such as "10.20.0.0/16 except 10.20.9.0/24", or "any"
+  //   errors, notes     sentences about entries that are wrong, or that were read differently or add nothing
+  function parseScope(text) {
+    var out = { include: [], exclude: [], errors: [], notes: [] };
+    var parts = String(text == null ? '' : text).split(/[\s,;]+/).filter(Boolean);
+    var entries = [];
+    for (var i = 0; i < parts.length; i++) {
+      var t = parts[i];
+      if (t === '!') {
+        if (i + 1 < parts.length) t = '!' + parts[++i];
+        else { out.errors.push('"!" needs a prefix right after it, such as !10.20.9.0/24.'); continue; }
+      }
+      if (/^(\*|any)$/i.test(t)) continue;
+      entries.push(t);
+    }
+    if (entries.length > SCOPE_MAX) {
+      out.errors.push(entries.length + ' entries. Use at most ' + SCOPE_MAX + ' in one field.');
+      entries = [];
+    }
+    entries.forEach(function (t) {
+      var not = t.charAt(0) === '!', body = not ? t.slice(1) : t;
+      var c = /%/.test(body) ? null : parseCidr(body);
+      if (!c) {
+        var slash = body.indexOf('/'), ip = parseIp(slash >= 0 ? body.slice(0, slash) : body);
+        out.errors.push(ip && slash >= 0
+          ? quoted(t) + ' has a prefix length that does not fit: use /0 to /' + (ip.family === 4 ? 32 : 128) + '.'
+          : quoted(t) + ' is not an IPv4 or IPv6 address or prefix.');
+        return;
+      }
+      var given = body.indexOf('/') >= 0 ? parseIp(body.slice(0, body.indexOf('/'))) : null;
+      if (given && maskBytes(given.bytes, c.prefix).join('.') !== given.bytes.join('.')) {
+        out.notes.push(quoted(body) + ' is read as ' + c.text + '.');
+      }
+      (not ? out.exclude : out.include).push(c);
+    });
+    function tidy(list, what) {
+      var kept = [];
+      list.forEach(function (c) {
+        if (kept.some(function (k) { return k.text === c.text; })) return;
+        var outer = list.filter(function (o) { return o !== c && o.text !== c.text && cidrContains(o, c); })[0];
+        if (outer) { out.notes.push(what + c.text + ' is inside ' + what + outer.text + ', so it adds nothing.'); return; }
+        kept.push(c);
+      });
+      return kept;
+    }
+    out.include = tidy(out.include, '');
+    out.exclude = tidy(out.exclude, '!');
+    if (out.include.length && out.exclude.length) {
+      if (out.include.every(function (c) { return out.exclude.some(function (x) { return cidrContains(x, c); }); })) {
+        out.errors.push('The ! entries leave out every address of the other entries, so nothing would match.');
+      }
+      out.exclude.forEach(function (x) {
+        if (!out.include.some(function (c) { return cidrContains(c, x) || cidrContains(x, c); })) {
+          out.notes.push('!' + x.text + ' is outside the other entries, so it changes nothing.');
+        }
+      });
+    }
+    var inc = out.include.map(function (c) { return c.text; }), exc = out.exclude.map(function (c) { return c.text; });
+    out.spl = inc.concat(exc.map(function (x) { return '!' + x; })).join(' ') || '*';
+    out.text = (inc.length ? inc.join(', ') : 'any') + (exc.length ? ' except ' + exc.join(', ') : '');
+    return out;
+  }
+
+  // The map's prefix fields together. dir: "both" also keeps traffic that runs from a destination prefix to a source
+  // prefix. Returns { from, to, dir, active, error, notes, key, text }: error is the first problem, with the field it
+  // is in; key changes whenever the search would.
+  function scopeOf(fromText, toText, dir) {
+    var from = parseScope(fromText), to = parseScope(toText);
+    var active = !!(from.include.length || from.exclude.length || to.include.length || to.exclude.length);
+    var d = active && dir === 'both' ? 'both' : 'one';
+    var error = from.errors.length ? 'Source prefixes: ' + from.errors[0] : to.errors.length ? 'Destination prefixes: ' + to.errors[0] : '';
+    var s = {
+      from: from, to: to, dir: d, active: active, error: error,
+      notes: from.notes.map(function (n) { return 'Source prefixes: ' + n; }).concat(to.notes.map(function (n) { return 'Destination prefixes: ' + n; })),
+      key: from.spl + '|' + to.spl + '|' + d
+    };
+    s.text = scopeText(s);
+    return s;
+  }
+
+  // "source 10.20.0.0/16 except 10.20.9.0/24, destination any, both directions", or "" when the scope is off.
+  // Takes a scope from scopeOf, or a saved one ({ from, to, dir } holding the macro lists).
+  function scopeText(s) {
+    if (!s) return '';
+    var from = typeof s.from === 'string' ? parseScope(s.from) : s.from, to = typeof s.to === 'string' ? parseScope(s.to) : s.to;
+    if (!from || !to || (from.spl === '*' && to.spl === '*')) return '';
+    return 'source ' + from.text + ', destination ' + to.text + (s.dir === 'both' ? ', both directions' : '');
+  }
+
+  // The saved form of a scope, for policy.source.scope: the macro lists and the text, or null when the scope is off.
+  function scopeRecord(s) {
+    if (!s || !s.active) return null;
+    return { from: s.from.spl, to: s.to.spl, dir: s.dir, text: s.text };
+  }
+
+  // Does a map row fall in the scope? The same test the hs_adm_scope macro runs in Splunk with cidrmatch.
+  function scopeMatch(s, client, server) {
+    if (!s || !s.active) return true;
+    function inList(list, ip) {
+      var c = parseCidr(ip);
+      if (!c) return !list.include.length;   // as in Splunk: cidrmatch is false for a value that is not an address
+      var inc = !list.include.length || list.include.some(function (x) { return cidrContains(x, c); });
+      return inc && !list.exclude.some(function (x) { return cidrContains(x, c); });
+    }
+    return (inList(s.from, client) && inList(s.to, server)) || (s.dir === 'both' && inList(s.to, client) && inList(s.from, server));
+  }
+
+  function vrfError(v) {
+    v = v == null ? '' : String(v);
+    return VRF_RE.test(v) ? '' : 'The VRF ' + quoted(v) + ' has characters the map does not search for. A VRF name can hold ' +
+      'letters, digits and _ . : / @ + - (up to 64), or be * for all VRFs.';
+  }
+
+  // The map's macro call for a VRF and a scope from scopeOf: `hs_adm_pairs("prod", "10.20.0.0/16", "*", "one")`.
+  // Returns null when the VRF or the scope cannot go into a search.
+  function pairsCall(vrf, s) {
+    var from = s && s.active ? s.from.spl : '*', to = s && s.active ? s.to.spl : '*', dir = s && s.active ? s.dir : 'one';
+    if (vrfError(vrf) || (s && s.error) || !SCOPE_SPL_RE.test(from) || !SCOPE_SPL_RE.test(to)) return null;
+    return '`hs_adm_pairs("' + vrf + '", "' + from + '", "' + to + '", "' + dir + '")`';
+  }
+
+  // ---------- policies for a VRF and its prefixes, with no application ----------
+
+  // A scope from scopeOf, or a saved one ({ from, to, dir } with the macro lists), with its lists parsed.
+  function scopeLists(s) {
+    if (!s) return null;
+    var from = typeof s.from === 'string' ? parseScope(s.from) : s.from, to = typeof s.to === 'string' ? parseScope(s.to) : s.to;
+    if (!from || !to) return null;
+    var active = !!(from.include.length || from.exclude.length || to.include.length || to.exclude.length);
+    return { from: from, to: to, dir: active && s.dir === 'both' ? 'both' : 'one', active: active };
+  }
+
+  // Name base of a policy for the map's VRF and prefixes: the VRF and the first prefix, such as prod-10-20-0-0-16, with
+  // -and-2-more when there are more. The policy name and its proposed NOG names start with it.
+  function scopeBase(vrf, s) {
+    var v = !vrf || vrf === '*' ? 'all-vrfs' : String(vrf), sc = scopeLists(s), entries = [];
+    if (sc && sc.active) {
+      entries = sc.from.include.concat(sc.to.include).map(function (c) { return c.text; })
+        .concat(sc.from.exclude.concat(sc.to.exclude).map(function (c) { return 'not-' + c.text; }));
+    }
+    var text = v + (entries.length ? '-' + entries[0] + (entries.length > 1 ? '-and-' + (entries.length - 1) + '-more' : '') : '');
+    return toK8sName(text, 'adm-scope').slice(0, 50).replace(/-+$/, '') || 'adm-scope';
+  }
+
+  // What a policy covers, in words: "application invoice, VRF prod" or "VRF prod, source 10.20.0.0/16, destination any".
+  function subjectText(policy) {
+    var vrf = policy.vrf && policy.vrf !== '*' ? policy.vrf : 'all';
+    if (policy.kind !== 'scope') return 'application ' + policy.app + ', VRF ' + vrf;
+    var sc = policy.source && policy.source.scope;
+    return 'VRF ' + vrf + (sc && sc.text ? ', ' + sc.text : ', every prefix');
+  }
+
+  // Two FNV-1a hashes of a string as 16 hex digits, for KV store keys that would otherwise be too long.
+  function hash64(text) {
+    function fnv(seed) {
+      var h = seed >>> 0;
+      for (var i = 0; i < text.length; i++) {
+        h ^= text.charCodeAt(i);
+        h = ((h & 0xffff) * 16777619 + ((((h >>> 16) * 16777619) & 0xffff) << 16)) >>> 0;
+      }
+      return ('0000000' + h.toString(16)).slice(-8);
+    }
+    return fnv(2166136261) + fnv(84696351);
+  }
+  // KV store key of the draft for a VRF and a set of prefixes. The record keeps the scope key, so the tab can tell
+  // two scopes apart even if their hashes met.
+  function scopeKeyOf(s) {
+    var sc = scopeLists(s);
+    return sc && sc.active ? sc.from.spl + '|' + sc.to.spl + '|' + sc.dir : '*|*|one';
+  }
+  function scopeDraftKey(vrf, s) { return 's.' + keyPart(vrf || '*') + '.' + hash64(scopeKeyOf(s)); }
+
   // ---------- protocols and ports ----------
 
   var PROTO_NUMBERS = { '1': 'ICMP', '6': 'TCP', '17': 'UDP', '58': 'ICMPV6' };
@@ -371,6 +562,11 @@
     shared: { suffix: 'shared', tier: 'shared', order: 3, verb: 'serve' },
     internet: { suffix: 'internet', tier: 'internet', order: 4, verb: 'serve' }
   };
+  // The same, for a policy that covers a VRF and its prefixes instead of one application.
+  var SCOPE_VERB = {
+    client: 'that only open connections', member: 'inside the map prefixes', hosts: 'that open and accept connections',
+    shared: 'that only accept connections', internet: 'on the Internet that only accept connections'
+  };
 
   function newEvidence() { return { flows: 0, bytes: 0, pairs: {}, seen: {}, policies: {}, denied: false, unsupported: {} }; }
   function addEvidence(ev, d) {
@@ -396,16 +592,33 @@
 
   // rows: normalized map rows. opts: { app, appMap, includeDenied, knownNames: { nogName: 1 }, mergeTiers }
   // Returns { rules, nogs (proposed), stats, appMap (with proposed NOGs mapped to the application) }.
+  // opts.app: the application whose dependencies become rules. Without it, every row does (a policy for the map's
+  // VRF and prefixes): opts.scope holds the prefixes, whose hosts count as the policy's own, and opts.base starts the
+  // proposed NOG names. Hosts outside any NOG with exactly the same dependencies share one proposed NOG; the others
+  // share one per /24 (IPv4) or /64 (IPv6) when there are two or more in it. result.groups lists every proposed
+  // group, kind "same", "net" or "one", for the map; result.nogs only the ones the rules use.
   function deriveRules(rows, opts) {
     opts = opts || {};
-    var app = opts.app, appMap = opts.appMap || {};
+    var app = opts.app || '', appMap = opts.appMap || {};
+    var scopeMode = !app, sc = scopeMode ? scopeLists(opts.scope) : null;
+    var base = scopeMode ? (opts.base || scopeBase(opts.vrf, opts.scope)) : app;
+    function inScope(ip) {
+      if (!sc || !sc.active) return false;
+      var c = parseCidr(ip);
+      if (!c) return false;
+      function has(list) {
+        return list.include.length > 0 && list.include.some(function (x) { return cidrContains(x, c); }) &&
+          !list.exclude.some(function (x) { return cidrContains(x, c); });
+      }
+      return has(sc.from) || has(sc.to);
+    }
     var stats = { rows: 0, denied: 0, noPort: 0, icmpv6: 0, unsupported: {}, dropped: [], noPortDeps: [] };
     var deps = dict(), depOrder = [];
     // Hosts outside any NOG. Hosts with the same NetBox name are one unit, as the map draws them as one group.
     var units = dict();
 
     function endpoint(r, side) {
-      var kind = r[side + '_kind'], inApp = r[side + '_appname'] === app;
+      var kind = r[side + '_kind'], inApp = scopeMode ? inScope(r[side]) : r[side + '_appname'] === app;
       if (kind === 'nog') return { key: 'nog:' + r[side + '_app'], nog: r[side + '_app'], inApp: inApp };
       var vrf = r.vrf_name || '', ip = String(r[side] == null ? '' : r[side]), name = r[side + '_name'] || '';
       var fam = (parseIp(ip) || { family: 4 }).family;
@@ -421,7 +634,7 @@
     }
 
     (rows || []).forEach(function (r) {
-      if (r.client_appname !== app && r.server_appname !== app) return;
+      if (!scopeMode && r.client_appname !== app && r.server_appname !== app) return;
       stats.rows++;
       if (r.deny && !opts.includeDenied) { stats.denied++; return; }
       var c = endpoint(r, 'client'), s = endpoint(r, 'server');
@@ -482,17 +695,44 @@
       var gk = u.vrf + '|' + u.family + '|' + cat + '|' + Object.keys(rec.sig).sort().join(';');
       var g = groups[gk];
       if (!g) {
-        g = groups[gk] = { vrf: u.vrf, family: u.family, category: cat, hosts: [], keys: [] };
+        g = groups[gk] = { vrf: u.vrf, family: u.family, category: cat, hosts: [], keys: [], kind: 'one' };
         groupList.push(g);
       }
       Object.keys(u.ips).forEach(function (ip) { g.hosts.push({ ip: ip, name: u.name }); });
       g.keys.push(hk);
+      if (g.keys.length > 1) g.kind = 'same';
       if (cat === 'member') {
         var role = roleOf(u.name, appMap);
         if (role && !g.role) g.role = role;
       }
     });
     groupList.forEach(function (g) { g.hosts.sort(function (a, b) { return compareIp(a.ip, b.ip); }); });
+    // Hosts whose dependencies no other host shares: two or more in one /24 (IPv4) or /64 (IPv6) become one group.
+    var blocks = dict(), blockOrder = [];
+    groupList.forEach(function (g) {
+      if (g.kind !== 'one') return;
+      var c = parseCidr(g.hosts[0].ip + '/' + (g.family === 6 ? 64 : 24));
+      if (!c) return;
+      var bk = g.vrf + '|' + c.text;
+      if (!blocks[bk]) { blocks[bk] = { cidr: c.text, list: [] }; blockOrder.push(bk); }
+      blocks[bk].list.push(g);
+    });
+    blockOrder.forEach(function (bk) {
+      var b = blocks[bk];
+      if (b.list.length < 2) return;
+      var first = b.list[0], cats = uniqueStrings(b.list.map(function (g) { return g.category; }));
+      var net = { vrf: first.vrf, family: first.family, category: cats.length === 1 ? cats[0] : 'hosts', hosts: [], keys: [],
+        kind: 'net', cidr: b.cidr };
+      b.list.forEach(function (g) {
+        net.hosts = net.hosts.concat(g.hosts);
+        net.keys = net.keys.concat(g.keys);
+        if (g.role && !net.role && net.category === 'member') net.role = g.role;
+        g.merged = true;
+      });
+      net.hosts.sort(function (x, y) { return compareIp(x.ip, y.ip); });
+      groupList.push(net);
+    });
+    groupList = groupList.filter(function (g) { return !g.merged; });
     groupList.sort(function (a, b) {
       return CATEGORIES[a.category].order - CATEGORIES[b.category].order || a.family - b.family ||
         b.hosts.length - a.hosts.length || compareIp(a.hosts[0].ip, b.hosts[0].ip);
@@ -512,28 +752,36 @@
 
     var proposed = groupList.map(function (g, i) {
       var cat = CATEGORIES[g.category];
-      var suffix = g.category === 'member' && g.role ? g.role : cat.suffix;
-      var base = toK8sName(app + '-' + suffix, 'adm-hosts');
-      if (g.family === 6) base = toK8sName(base + '-v6');
-      if (manyVrfs) base = toK8sName(base + '-' + (g.vrf || 'novrf'));
-      var name = base, n = 2;
-      while (taken[name]) name = toK8sName(base.slice(0, 58) + '-' + (n++));
+      var suffix = g.kind === 'net' ? g.cidr : g.category === 'member' && g.role ? g.role : cat.suffix;
+      var nb = toK8sName(base + '-' + suffix, 'adm-hosts');
+      if (g.family === 6 && g.kind !== 'net') nb = toK8sName(nb + '-v6');
+      if (manyVrfs) nb = toK8sName(nb + '-' + (g.vrf || 'novrf'));
+      var name = nb, n = 2;
+      while (taken[name]) name = toK8sName(nb.slice(0, 58) + '-' + (n++));
       taken[name] = 1;
       g.keys.forEach(function (hk) { hostNog[hk] = name; });
       var tier = g.category === 'member' ? (g.role || cat.tier) : cat.tier;
-      appMapX[name] = { app: app, tier: tier };
+      appMapX[name] = { app: base, tier: tier };
       var names = uniqueStrings(g.hosts.map(function (h) { return h.name || h.ip; }));
-      return {
+      var where = g.vrf ? ' in VRF ' + g.vrf : '';
+      var description = g.kind === 'net'
+        ? 'Hosts outside any NOG in ' + g.cidr + where + ' whose dependencies differ: ' + shortList(names, 4) +
+          '. Every rule for this group covers all of them. Proposed by Hypershield ADM.'
+        : 'Hosts outside any NOG ' + (scopeMode ? SCOPE_VERB[g.category] : 'that ' + cat.verb + ' ' + app) + where + ': ' +
+          shortList(names, 4) + '. Proposed by Hypershield ADM.';
+      var out = {
         id: 'n' + (i + 1),
         name: name,
         vrf: g.vrf,
         family: g.family,
         category: g.category,
         tier: tier,
+        kind: g.kind,
         hosts: g.hosts,
-        description: 'Hosts outside any NOG that ' + cat.verb + ' ' + app + (g.vrf ? ' in VRF ' + g.vrf : '') + ': ' +
-          shortList(names, 4) + '. Proposed by Hypershield ADM.'
+        description: description
       };
+      if (g.kind === 'net') out.cidr = g.cidr;
+      return out;
     });
 
     // Group-level rules: one per consumer -> provider pair, with every port seen between them.
@@ -546,7 +794,8 @@
       if (!plist.length) { pending.push({ pk: pk, d: d }); return; }
       var p = pairs[pk];
       if (!p) {
-        p = pairs[pk] = { sources: [cn], destinations: [sn], ports: dict(), ev: newEvidence(), cIn: d.c.inApp, self: cn === sn };
+        // A policy for a VRF merges every source, an application policy only its own tiers (see below).
+        p = pairs[pk] = { sources: [cn], destinations: [sn], ports: dict(), ev: newEvidence(), cIn: scopeMode || d.c.inApp, self: cn === sn };
         pairOrder.push(pk);
       }
       plist.forEach(function (e) { p.ports[portKey(e)] = e; });
@@ -561,6 +810,7 @@
 
     var list = pairOrder.map(function (k) { return pairs[k]; });
     // Tiers of the application that call the same provider on the same ports share one rule. Same access, fewer rules.
+    // In a policy for a VRF, every source that does.
     if (opts.mergeTiers !== false) {
       var buckets = dict(), merged = [];
       list.forEach(function (p) {
@@ -609,27 +859,38 @@
     // Only proposed groups that a rule uses.
     var used = dict();
     rules.forEach(function (r) { r.sources.concat(r.destinations).forEach(function (n) { used[n] = 1; }); });
-    proposed = proposed.filter(function (g) { return used[g.name]; });
-    return { rules: rules, nogs: proposed, stats: stats, appMap: appMapX };
+    return { rules: rules, nogs: proposed.filter(function (g) { return used[g.name]; }), groups: proposed, stats: stats, appMap: appMapX };
   }
 
+  // One of the Row limit choices; anything else, such as a draft saved before 1.2.0, reads as the default 5,000.
+  function rowLimitOf(v) {
+    var n = +v;
+    return ROW_LIMITS.indexOf(n) >= 0 ? n : ROW_LIMIT;
+  }
+
+  // o.app for an application's policy; o.kind 'scope' (and o.scope) for one that covers the map's VRF and prefixes.
   function newPolicy(o) {
     o = o || {};
-    var app = o.app || '';
+    var scoped = o.kind === 'scope', app = scoped ? '' : (o.app || '');
+    var base = scoped ? (o.base || scopeBase(o.vrf, o.scope)) : '';
     return {
       version: 1,
+      kind: scoped ? 'scope' : 'app',
       app: app,
+      base: base,
       vrf: o.vrf || '*',
-      name: toK8sName(app + '-allow'),
+      name: toK8sName((scoped ? base : app) + '-allow'),
       namespace: o.namespace || 'hypershield',
-      labels: [['app', toLabelValue(app) || 'adm'], ['generated-by', 'hypershield-adm']],
+      labels: scoped ? [['scope', toLabelValue(base) || 'adm'], ['generated-by', 'hypershield-adm']]
+        : [['app', toLabelValue(app) || 'adm'], ['generated-by', 'hypershield-adm']],
       includeDenied: !!o.includeDenied,
       rules: [],
       nogs: [],
       ignored: [],
       source: {
         earliest: o.earliest || '', latest: o.latest || '', from: o.from || '', to: o.to || '',
-        builtAt: o.now || new Date().toISOString(), truncated: !!o.truncated, stats: null
+        builtAt: o.now || new Date().toISOString(), truncated: !!o.truncated, rowLimit: rowLimitOf(o.rowLimit), stats: null,
+        scope: scopeRecord(o.scope)
       }
     };
   }
@@ -637,7 +898,8 @@
   // A new policy built from the current map rows.
   function buildPolicy(rows, o) {
     var p = newPolicy(o);
-    var d = deriveRules(rows, { app: o.app, appMap: o.appMap, includeDenied: p.includeDenied, knownNames: o.knownNames });
+    var d = deriveRules(rows, { app: p.app, scope: o.scope, base: p.base, vrf: p.vrf, appMap: o.appMap, includeDenied: p.includeDenied,
+      knownNames: o.knownNames });
     p.rules = d.rules;
     p.nogs = d.nogs;
     p.source.stats = d.stats;
@@ -768,7 +1030,7 @@
     return cidrList(proposedMembers(g)) === cidrList(e.members || []) ? 'created' : 'clash';
   }
 
-  // ctx: { nogIndex (null when the lookup could not be read), truncated }.
+  // ctx: { nogIndex (null when the lookup could not be read), truncated, rowLimit (else the policy's own) }.
   // Returns { issues, byRule, counts, usedNogs (proposed NOGs to create), createdNogs, bytes }.
   function validate(policy, ctx) {
     ctx = ctx || {};
@@ -808,8 +1070,15 @@
       add('warning', enabled.length + ' rules. The guide puts the per-policy limit at "1K/4K" without saying which applies (p.167).', null, 'count');
     }
     if (ctx.truncated) {
-      add('warning', 'The map search stopped at its ' + ROW_LIMIT.toLocaleString('en-US') + '-row limit, so some dependencies may be missing. ' +
-        'Pick a VRF or a shorter time range.', null, 'truncated');
+      var lim = rowLimitOf(ctx.rowLimit || (policy.source && policy.source.rowLimit));
+      add('warning', 'The map search stopped at its ' + lim.toLocaleString('en-US') + '-row limit, so some dependencies may be missing. ' +
+        (lim < ROW_LIMITS[ROW_LIMITS.length - 1] ? 'Raise the Row limit on the map, pick' : 'Pick') +
+        ' a VRF, narrow the prefixes or shorten the time range.', null, 'truncated');
+    }
+    var scope = policy.source && policy.source.scope;
+    if (scope && scope.text && policy.kind !== 'scope') {
+      add('warning', 'The map was limited to prefixes (' + scope.text + '), so dependencies outside them are not in this policy. ' +
+        'Clear the Source and Destination prefixes on the map, then rebuild, to cover the whole VRF.', null, 'scope');
     }
     if (!refChecks) {
       add('warning', 'The NOG lookup could not be read, so references, namespaces and IPv4/IPv6 pairs are not checked, ' +
@@ -905,6 +1174,13 @@
     if (created.length) {
       add('info', shortList(created, 6) + (created.length === 1 ? ' is' : ' are') + ' now in the NOG lookup with the same hosts, so ' +
         (created.length === 1 ? 'it is' : 'they are') + ' no longer in the NOG download.', null, 'created');
+    }
+    var nets = toCreate.filter(function (g) { return g.kind === 'net'; });
+    if (nets.length) {
+      add('info', shortList(nets.map(function (g) { return g.name + ' (' + g.cidr + ', ' + g.hosts.length + ' hosts)'; }), 4) +
+        (nets.length === 1 ? ' groups hosts' : ' group hosts') + ' outside any NOG by subnet. Their dependencies differ, so each rule ' +
+        'for such a group lets every host in it do what any one of them did. To keep hosts apart, put them in NOGs of their own in ' +
+        'Hypershield, run the context refresh and rebuild.', null, 'netgroup');
     }
 
     // Rules are checked in order (guide p.18 and p.192). A rule that an earlier rule fully covers is never reached.
@@ -1198,9 +1474,10 @@
       : 'Hypershield security policy: request body for POST /api/hs/v1/policies.';
     var lines = [
       what,
-      'Built by Hypershield ADM ' + VERSION + ' for application ' + policy.app + ', VRF ' +
-        (policy.vrf && policy.vrf !== '*' ? policy.vrf : 'all') + ', from flows seen ' + rangeText(src) + '.'
+      'Built by Hypershield ADM ' + VERSION + ' for ' + (policy.kind === 'scope' ? 'every dependency on the map in ' : '') +
+        subjectText(policy).replace(/, (source|every prefix).*$/, '') + ', from flows seen ' + rangeText(src) + '.'
     ];
+    if (src.scope && src.scope.text) lines.push('Only flows inside the map prefixes: ' + src.scope.text + '.');
     if (kind === 'nogs') {
       lines.push('Create these groups before the policy that references them. Check spec.virtualNetwork against a NOG from your Timescape API.');
     } else {
@@ -1245,6 +1522,7 @@
     policy.rules.forEach(function (r) {
       if (r.enabled) r.sources.concat(r.destinations).forEach(function (n) { used[n] = 1; });
     });
+    if (policy.kind === 'scope') return [];   // no application to keep them with
     return (policy.nogs || []).filter(function (g) {
       if (!used[g.name] || seen[g.name]) return false;
       seen[g.name] = 1;
@@ -1277,7 +1555,9 @@
     if (!isObj(p) || p.version !== 1 || !Array.isArray(p.rules)) throw new Error('The saved draft has an unknown format.');
     var out = {
       version: 1,
-      app: str(p.app),
+      kind: p.kind === 'scope' ? 'scope' : 'app',
+      app: p.kind === 'scope' ? '' : str(p.app),
+      base: p.kind === 'scope' ? toK8sName(str(p.base), 'adm-scope') : '',
       vrf: str(p.vrf) || '*',
       name: str(p.name),
       namespace: str(p.namespace),
@@ -1292,19 +1572,33 @@
     var src = isObj(p.source) ? p.source : {};
     ['earliest', 'latest', 'from', 'to', 'builtAt'].forEach(function (k) { out.source[k] = str(src[k]); });
     out.source.truncated = !!src.truncated;
+    out.source.rowLimit = rowLimitOf(src.rowLimit);
+    var sc = isObj(src.scope) ? src.scope : null;
+    out.source.scope = sc && typeof sc.from === 'string' && typeof sc.to === 'string' && SCOPE_SPL_RE.test(sc.from) && SCOPE_SPL_RE.test(sc.to)
+      ? { from: sc.from || '*', to: sc.to || '*', dir: sc.dir === 'both' ? 'both' : 'one', text: '' } : null;
+    if (out.source.scope) {
+      out.source.scope.text = scopeText(out.source.scope);
+      if (!out.source.scope.text) out.source.scope = null;
+    }
     var st = isObj(src.stats) ? src.stats : null;
     out.source.stats = st ? {
       rows: +st.rows || 0, denied: +st.denied || 0, noPort: +st.noPort || 0, icmpv6: +st.icmpv6 || 0,
       unsupported: isObj(st.unsupported) ? st.unsupported : {}, dropped: depList(st.dropped), noPortDeps: depList(st.noPortDeps)
     } : null;
     out.nogs = (Array.isArray(p.nogs) ? p.nogs : []).filter(isObj).map(function (g, i) {
-      return {
+      var o = {
         id: str(g.id) || 'n' + (i + 1), name: str(g.name), vrf: str(g.vrf), family: g.family === 6 ? 6 : 4,
         category: CATEGORIES[g.category] ? g.category : 'hosts', tier: str(g.tier) || 'app',
+        kind: g.kind === 'same' || g.kind === 'net' ? g.kind : 'one',
         hosts: (Array.isArray(g.hosts) ? g.hosts : []).filter(function (h) { return isObj(h) && typeof h.ip === 'string' && parseIp(h.ip); })
           .map(function (h) { return { ip: h.ip, name: str(h.name) }; }),
         description: str(g.description)
       };
+      var c = o.kind === 'net' && typeof g.cidr === 'string' ? parseCidr(g.cidr) : null;
+      if (o.kind === 'net') {
+        if (c && c.text === g.cidr) o.cidr = c.text; else o.kind = 'one';
+      }
+      return o;
     }).filter(function (g) { return g.name; });
     var nogIds = dict();
     out.nogs.forEach(function (g) {
@@ -1338,6 +1632,8 @@
   return {
     VERSION: VERSION,
     ROW_LIMIT: ROW_LIMIT,
+    ROW_LIMITS: ROW_LIMITS,
+    rowLimitOf: rowLimitOf,
     EPHEMERAL_MIN: EPHEMERAL_MIN,
     ROLE_RE: ROLE_RE,
     SINK_ROLE: SINK_ROLE,
@@ -1353,6 +1649,15 @@
     hostCidr: hostCidr,
     compareIp: compareIp,
     isPublicIp: isPublicIp,
+    SCOPE_MAX: SCOPE_MAX,
+    VRF_RE: VRF_RE,
+    parseScope: parseScope,
+    scopeOf: scopeOf,
+    scopeText: scopeText,
+    scopeRecord: scopeRecord,
+    scopeMatch: scopeMatch,
+    vrfError: vrfError,
+    pairsCall: pairsCall,
     normProto: normProto,
     portKey: portKey,
     uniqPorts: uniqPorts,
@@ -1375,6 +1680,12 @@
     buildNogIndex: buildNogIndex,
     validate: validate,
     uncovered: uncovered,
+    scopeLists: scopeLists,
+    scopeBase: scopeBase,
+    scopeKeyOf: scopeKeyOf,
+    scopeDraftKey: scopeDraftKey,
+    subjectText: subjectText,
+    hash64: hash64,
     ignoreRules: ignoreRules,
     depKey: depKey,
     addRules: addRules,

@@ -1,5 +1,62 @@
 # Changelog
 
+## hypershield_adm 1.2.0 (build 20), hs-goflow2 1.0.1
+
+### Added
+
+**A policy for a VRF and its prefixes**
+* With All applications, the Policy tab offers a policy for every dependency on the map: the VRF, the prefixes, the direction and the time range. Its button names what the policy covers, and opens the saved draft when there is one. Picking an application shows that application's policy, as before.
+* Names come from the map: the VRF and the first prefix, such as `prod-10-20-0-0-16-allow` with the label `scope=prod-10-20-0-0-16`. One draft per VRF and prefix set, with `kind`, `scope_key` and `scope` fields in the KV record.
+* Hosts inside the prefixes are the policy's own hosts. Sources that call the same provider on the same ports share one rule.
+* Policy YAML and PDF report on the map use this policy when the map shows All applications. Before, Policy YAML was disabled and the report had no policy.
+
+**Hosts outside NOGs**
+* Group view draws hosts outside any NOG as the Policy tab proposes them: one dashed Proposed NOG box for hosts with exactly the same dependencies, and one dashed box per /24 (IPv4) or /64 (IPv6) for the others when two or more are in it. A Details click lists the hosts, up to 200, and names the proposed NOG.
+* The Policy tab proposes the same /24 and /64 groups, named after the subnet, such as `invoice-10-71-5-0-24`, and a check notes that each rule for such a group covers all its hosts.
+
+**Map inputs**
+* Row limit input: 5,000 (default), 10,000, 25,000 or 50,000 rows. 50,000 is the most Splunk's REST API returns by default (`[restapi] maxresultrows`).
+* A Submit button. The map searches when you press it, or Enter in a prefix box, and once when the page opens. A yellow line says when the inputs differ from the ones the map shows.
+* A banner over the map while it searches, with the VRF, prefixes, row limit, percent done and seconds so far.
+* A view with more than 1,500 boxes or 3,000 lines waits for Draw anyway. 50,000 boxes kept the page busy for more than a minute in a Chromium-based browser.
+
+**Prefixes inside a VRF**
+* Source prefixes, Destination prefixes and Direction inputs on ADM Map, after the VRF. Entries are IPv4 or IPv6 prefixes or single addresses. An entry with `!` in front leaves that range out, and Both directions also keeps the traffic that runs from a destination prefix to a source prefix.
+* Every entry is checked in the browser before the search runs. A wrong entry stops the map with a message that names it, and no search runs until it is fixed. Host bits are cleared, and the line under the toolbar says how an entry was read.
+* The map opens on All applications, and goes back to it after a change of VRF or when the picked application has no rows in a new search. Before, it opened on the application with the most groups, and kept a pick from another VRF.
+* The prefixes appear in the map header, the print, the SVG and PNG title, the PDF report, the Policy tab's status line, a new Policy tab check, the YAML header comment and the saved draft. They are part of the page URL.
+* Macros `hs_adm_pairs(4)` (VRF, source prefixes, destination prefixes, direction), `hs_adm_scope(3)` and `hs_adm_in(2)`. `hs_adm_pairs(1)` now calls `hs_adm_pairs(4)` for the whole VRF.
+
+**Map**
+* The line under the toolbar says when the search stopped at its row limit. Before, only the Policy tab said so.
+* Layout of large maps in linear time where traffic runs in a circle, and line spacing counted in one pass. A 50,000-row map lays out in about a second in the test harness.
+* The Details panel lists up to 200 members, host pairs or dependencies, with a count of the rest.
+
+### Changed
+
+**Map search**
+* The IPFIX edge summary and the DPU policy logs are read in one search pass, not through an `append` subsearch. Splunk stops that subsearch at 50,000 rows and 60 seconds by default, so a long time range with many policy-log flows lost dependencies with no warning on the map. On Splunk 10.6.2.5, 65,000 policy-log flows over 30 days came back as 50,000 rows in 16.1 seconds before, and as all 65,000 in 9.6 seconds now.
+* `hs_adm_pairs` starts with its search terms, not with `search`. Run it without a leading pipe; Splunk adds `search` in front.
+* The Details panel and the PDF report say that the map covers the whole time range you pick. The 15 minutes is how often the summary is extended.
+
+**Build**
+* Build number 20, so browsers fetch the new static files.
+
+### Security
+* A crafted link to ADM Map could add SPL to the map search through the VRF value, which went into the search text unescaped, and the search ran as whoever opened the link. The map now checks the VRF name (letters, digits and `_ . : / @ + -`, up to 64 characters, or `*`) and the prefix lists before they reach the search, and sets the search text without tokens. The macros check their arguments again with `validation`.
+* The Setup page saves the syslog index only if it is an index name (letters, digits, `_`, `-` and `*`), since it becomes part of `hs_adm_policy_logs`.
+
+### Tests
+* `test/e2e/scope_e2e.js`: the prefix inputs, wrong entries, a crafted VRF value, the URL, Submit and Enter, the searching banner, the row limit, the Application list after a change, grouped hosts, the draw limit, the policy for a VRF and its prefixes, the Policy tab, YAML, drafts and the PDF report.
+* Unit tests for the Row limit choices in the view, the map and the core, the Submit wiring, VRF policies, their names and draft keys, and the /24 and /64 groups.
+* The harness has separate default and submitted token models, with `setInput` and `submit` to imitate an input change and the Submit button.
+* `test/fixtures/scope_parity.json`: 733 rows whose matching result was recorded on Splunk 10.6.2.5. The unit tests check the browser's matcher against it.
+* The harness sends a plain search string set after the search manager is created as it is, without filling in tokens, as Splunk Web does.
+
+### Unchanged
+
+* Indexes, source types, the edge summary search, the lookups and the collector. The KV store collection gained three optional fields.
+
 ## hypershield_adm 1.1.0 (build 14), hs-goflow2 1.0.1
 
 ### Added

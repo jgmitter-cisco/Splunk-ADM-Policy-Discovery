@@ -62,6 +62,9 @@ async function scenario(name, patch, fn) {
   page.on('dialog', function (d) { d.accept(); });
   try {
     await page.waitForSelector('svg.hsadm-svg', { timeout: 15000 });
+    // The map opens on All applications; the Policy tab builds one application's policy.
+    await page.waitForSelector('.hsadm-app option[value="invoice"]', { state: 'attached', timeout: 15000 });
+    await page.selectOption('.hsadm-app', 'invoice');
     await page.click('.hsadm-tab[data-view="policy"]');
     var detail = await fn(page, dash);
     var errs = dash.logs.pageErrors.map(function (e) { return e.message || String(e); })

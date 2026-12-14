@@ -127,7 +127,7 @@
   // ------------------------------------------------------------------ models
 
   // A Backbone-like model. Models created with the same `peers` array share `attributes`, and a
-  // change fires change:<name> and change on every peer (used for default/submitted tokens).
+  // change fires change:<name> and change on every peer.
   function Model(attributes, peers) {
     this.attributes = attributes || {};
     this._peers = peers || [];
@@ -167,13 +167,16 @@
   var registry = {};
   var tokenState = null;
 
+  // Two token models, as in a Simple XML form: inputs write to 'default' (form.<name> and <name>), and Submit copies
+  // 'default' into 'submitted'. Both start from the fixture's tokens. `values` is the submitted set.
   function initTokens() {
     if (tokenState) return tokenState;
-    var values = assign({}, cfg().tokens), peers = [];
+    var init = cfg().tokens || {}, defaults = assign({}, init), submitted = assign({}, init);
     tokenState = {
-      values: values,
-      defaultModel: new Model(values, peers),
-      submittedModel: new Model(values, peers)
+      values: submitted,
+      defaultValues: defaults,
+      defaultModel: new Model(defaults, []),
+      submittedModel: new Model(submitted, [])
     };
     tokenState.defaultModel.id = 'default';
     tokenState.submittedModel.id = 'submitted';
@@ -328,6 +331,9 @@
     this.id = this.name = attrs.id || ('search' + (++searchSeq));
     delete attrs.id;
     this.options = options;
+    // With { tokens: true }, Splunk reads $tokens$ in the settings given here. A plain string set later is sent as
+    // it is (checked on Splunk 10.6.2.5); mvc.tokenSafe() strings are always templates.
+    this._initial = assign({}, attrs);
     this.settings = this.query = new Model(attrs);
     this._results = [];
     this._gen = 0;
@@ -338,8 +344,10 @@
     this._done = false;
     Components.registerInstance(this.id, this);
     managers.push(this);
+    // { tokenNamespace: 'submitted' } reads tokens from the submitted model, so the search waits for Submit.
+    this._tokenModel = options.tokenNamespace === 'submitted' ? tokenState.submittedModel : tokenState.defaultModel;
     this._onTokenChange = function () { if (self._autostart()) self._schedule(false); };
-    tokenState.defaultModel.on('change', this._onTokenChange);
+    this._tokenModel.on('change', this._onTokenChange);
     this.settings.on('change:search change:earliest_time change:latest_time', function () {
       if (self._autostart()) self._schedule(false);
     });
@@ -361,7 +369,7 @@
     this._abort();
     untrack(this._timer);
     this._timer = null;
-    tokenState.defaultModel.off('change', this._onTokenChange);
+    this._tokenModel.off('change', this._onTokenChange);
     Components.revokeInstance(this.id);
     var i = managers.indexOf(this);
     if (i >= 0) managers.splice(i, 1);
@@ -399,15 +407,16 @@
 
   SearchManager.prototype._resolve = function () {
     var self = this, missing = [];
-    function lookup(name) { return tokenState.values[name]; }
+    function lookup(name) { return self._tokenModel.attributes[name]; }
     function r(key) {
       var v = self.settings.get(key);
       if (v == null) return v;
       v = String(v);
-      if (!self.options.tokens && !hasOwn.call(tokenSafeStrings, v)) {
+      var template = hasOwn.call(tokenSafeStrings, v) || (self.options.tokens && self._initial[key] === v);
+      if (!template) {
         if (HAS_TOKEN_RE.test(v) && !self._warnedLiteral) {
-          warn('search "' + self.id + '" has $tokens$ in ' + key + ' but was created without { tokens: true } ' +
-            'or mvc.tokenSafe(); Splunk sends them literally, and so does the mock');
+          warn('search "' + self.id + '" has $tokens$ in ' + key + ' that is neither a setting given with { tokens: true } ' +
+            'nor an mvc.tokenSafe() string; Splunk sends them literally, and so does the mock');
           self._warnedLiteral = true;
         }
         return v;
@@ -1306,7 +1315,28 @@
   var MOCK = global.__HS_MOCK__ = assign(global.__HS_MOCK__ || {}, {
     calls: [],
     searches: [],
-    setToken: function (name, value) { initTokens().defaultModel.set(name, value); return value; },
+    // An input changed and was submitted at once (an input with searchWhenChanged, or a change and then Submit).
+    setToken: function (name, value) {
+      var t = initTokens();
+      t.defaultModel.set(name, value);
+      if (hasOwn.call(t.defaultValues, 'form.' + name)) t.defaultModel.set('form.' + name, value);
+      t.submittedModel.set(name, value);
+      return value;
+    },
+    // An input changed in the form; nothing is submitted until submit().
+    setInput: function (name, value) {
+      var o = {};
+      o['form.' + name] = value;
+      o[name] = value;
+      initTokens().defaultModel.set(o);
+      return value;
+    },
+    // The Submit button: the default tokens are copied into the submitted model.
+    submit: function () {
+      var t = initTokens();
+      t.submittedModel.set(assign({}, t.defaultValues));
+    },
+    defaultToken: function (name) { return initTokens().defaultValues[name]; },
     getToken: function (name) { return initTokens().values[name]; },
     tokens: function () { return assign({}, initTokens().values); },
     kvDump: function (collection) {

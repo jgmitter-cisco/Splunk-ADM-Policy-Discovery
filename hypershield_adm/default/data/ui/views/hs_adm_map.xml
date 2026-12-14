@@ -1,7 +1,8 @@
 <form version="1.1" theme="dark" script="hs_adm_map.js" stylesheet="hs_adm_map.css,hs_adm_policy.css">
   <label>ADM Map</label>
-  <description>Application dependency map from Smart Switch DPU IPFIX and DPU policy logs, grouped by Hypershield network object groups. The Policy tab turns an application's dependencies into allow rules you can edit and download.</description>
-  <fieldset submitButton="false" autoRun="true">
+  <description>Application dependency map from Smart Switch DPU IPFIX and DPU policy logs, grouped by Hypershield network object groups. Source and Destination prefixes narrow the map inside the VRF (! in front leaves a prefix out). Press Submit to search with the inputs. The Policy tab turns the dependencies of one application, or with All applications of everything on the map, into allow rules you can edit and download.</description>
+  <!-- The map searches when Submit is pressed (and once when the page opens), so a half-typed prefix never starts a search. -->
+  <fieldset submitButton="true" autoRun="true">
     <input type="time" token="tr">
       <label>Time</label>
       <default><earliest>-24h@h</earliest><latest>now</latest></default>
@@ -16,6 +17,29 @@
         <query>`hs_adm_summary_index` | stats count BY vrf_name | sort vrf_name</query>
         <earliest>$tr.earliest$</earliest><latest>$tr.latest$</latest>
       </search>
+    </input>
+    <!-- Read by hs_adm_map.js, which checks every entry before it reaches the search. -->
+    <input type="text" token="src_prefixes" id="hs_src_prefixes">
+      <label>Source prefixes</label>
+    </input>
+    <input type="text" token="dst_prefixes" id="hs_dst_prefixes">
+      <label>Destination prefixes</label>
+    </input>
+    <input type="radio" token="prefix_dir" id="hs_prefix_dir">
+      <label>Direction</label>
+      <choice value="one">Source to destination</choice>
+      <choice value="both">Both directions</choice>
+      <default>one</default>
+    </input>
+    <!-- The most rows the map search returns. 50,000 is the most Splunk's REST API returns ([restapi] maxresultrows). -->
+    <input type="dropdown" token="row_limit" id="hs_row_limit">
+      <label>Row limit</label>
+      <showClearButton>false</showClearButton>
+      <choice value="5000">5,000</choice>
+      <choice value="10000">10,000</choice>
+      <choice value="25000">25,000</choice>
+      <choice value="50000">50,000</choice>
+      <default>5000</default>
     </input>
   </fieldset>
   <row>

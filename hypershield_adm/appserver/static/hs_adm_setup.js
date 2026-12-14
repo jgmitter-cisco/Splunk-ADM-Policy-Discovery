@@ -125,6 +125,12 @@ require([
   }
 
   function save(refresh) {
+    // The index goes into the hs_adm_policy_logs macro, which the map search uses as plain search terms.
+    var idxIn = $('syslog_index').value.trim();
+    if (idxIn && !/^[A-Za-z0-9_*][A-Za-z0-9_*-]{0,79}$/.test(idxIn)) {
+      msg('Not saved: the syslog index name can hold letters, digits, _, - and *, such as hypershield or syslog_*.', false);
+      return;
+    }
     msg('Saving...', true);
     var params = {};
     FIELDS.forEach(function (f) {
