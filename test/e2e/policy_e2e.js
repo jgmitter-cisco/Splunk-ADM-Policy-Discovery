@@ -542,7 +542,47 @@ async function main() {
     var r = recs[0];
     eq([r._key, r.app, r.vrf, r.name, r.namespace, r.updated_by, r.created_by], ['p.invoice.prod', 'invoice', 'prod', 'invoice-zero-trust', 'hypershield', 'alice', 'alice'], 'record fields');
     eq(JSON.parse(r.doc).rules.length, 14, 'rules in the draft');
-    ok(/Saved draft\. Last saved .* by alice\./.test(await text(page, '.hsp-state')), 'state line');
+    eq([r.draft, r.version], ['p.invoice.prod', 1], 'version fields');
+    ok(/Saved draft, version 1\. Last saved .* by alice\./.test(await text(page, '.hsp-state')), 'state line: ' + await text(page, '.hsp-state'));
+    eq(await page.$$eval('select[data-f="version"] option', function (o) { return o.map(function (x) { return x.textContent.replace(/ · .*/, ''); }); }),
+      ['1 (latest)'], 'version list');
+  });
+
+  await check('Save as new version keeps version 1 read-only and saves version 2', async function () {
+    await page.fill('input[data-f="labels"]', 'app=invoice, generated-by=hypershield-adm, stage=two');
+    await page.press('input[data-f="labels"]', 'Tab');
+    await page.waitForFunction(function () { return /Unsaved changes\./.test(document.querySelector('.hsp-state').textContent); });
+    await page.click('[data-act="savenew"]');
+    await waitText(page, '.hsp-msg', /Saved as version 2\. Version 1 is kept, read-only\./);
+    var recs = (await page.evaluate(function () { return window.__HS_MOCK__.kvDump(); })).hs_adm_policy_drafts || [];
+    recs.sort(function (a, b) { return a._key < b._key ? -1 : 1; });
+    eq(recs.map(function (r) { return [r._key, r.draft, r.version]; }), [['p.invoice.prod', 'p.invoice.prod', 2], ['p.invoice.prod~1', 'p.invoice.prod', 1]], 'records');
+    eq(JSON.parse(recs[0].doc).labels, [['app', 'invoice'], ['generated-by', 'hypershield-adm'], ['stage', 'two']], 'version 2 labels');
+    eq(JSON.parse(recs[1].doc).labels, [['app', 'invoice'], ['generated-by', 'hypershield-adm']], 'version 1 labels kept');
+    eq(recs[1].created_by, 'alice', 'version 1 keeps its fields');
+    await page.waitForFunction(function () { return document.querySelectorAll('select[data-f="version"] option').length === 2; });
+    eq(await page.$$eval('select[data-f="version"] option', function (o) { return o.map(function (x) { return x.textContent.replace(/ · .*/, ''); }); }),
+      ['2 (latest)', '1'], 'version list');
+    ok(/Saved draft, version 2\./.test(await text(page, '.hsp-state')), 'state line');
+  });
+
+  await check('an older version opens read-only, and saving it adds a new latest version', async function () {
+    await page.selectOption('select[data-f="version"]', '1');
+    await waitText(page, '.hsp-state', /Version 1, read-only\. The latest is version 2\. Saved .* by alice\. Save as new version makes it version 3, the latest\./);
+    await dash.screenshot('e2e-07-older-version');
+    eq(await page.$eval('input[data-f="labels"]', function (i) { return i.value; }), 'app=invoice, generated-by=hypershield-adm', 'version 1 labels shown');
+    ok(await page.$eval('[data-act="save"]', function (b) { return b.disabled; }), 'Save draft disabled on an older version');
+    ok(await page.$eval('[data-act="savenew"]', function (b) { return !b.disabled && /primary/.test(b.className); }), 'Save as new version is the main button');
+    eq(await rowCount(page), 14, 'rows of version 1');
+    await page.click('[data-act="savenew"]');
+    await waitText(page, '.hsp-msg', /Saved as version 3\. Version 2 is kept, read-only\./);
+    var recs = (await page.evaluate(function () { return window.__HS_MOCK__.kvDump(); })).hs_adm_policy_drafts || [];
+    recs.sort(function (a, b) { return a._key < b._key ? -1 : 1; });
+    eq(recs.map(function (r) { return [r._key, r.version]; }), [['p.invoice.prod', 3], ['p.invoice.prod~1', 1], ['p.invoice.prod~2', 2]], 'records');
+    eq(JSON.parse(recs[0].doc).labels, JSON.parse(recs[1].doc).labels, 'version 3 has the content of version 1');
+    await page.waitForFunction(function () { return document.querySelectorAll('select[data-f="version"] option').length === 3; });
+    eq(await page.$eval('select[data-f="version"]', function (x) { return x.value; }), '3', 'latest selected');
+    ok(!(await page.$eval('[data-act="save"]', function (b) { return b.disabled; })), 'Save draft enabled again');
   });
 
   await check('reload reopens the saved draft and finds dependencies it does not allow', async function () {
@@ -586,15 +626,73 @@ async function main() {
     return want + ' rows';
   });
 
-  await check('Delete draft removes the KV record and rebuilds from the map', async function () {
+  function drafts() {
+    return page.evaluate(function () {
+      return (window.__HS_MOCK__.kvDump().hs_adm_policy_drafts || []).map(function (r) { return [r._key, r.version, r.max_version == null ? null : r.max_version]; })
+        .sort(function (a, b) { return a[0] < b[0] ? -1 : 1; });
+    });
+  }
+  function versionList() {
+    return page.$$eval('select[data-f="version"] option', function (o) { return o.map(function (x) { return x.textContent.replace(/ · .*/, ''); }); });
+  }
+
+  await check('Delete removes only the open version, and the previous version becomes the latest', async function () {
     var before = dialogs.length;
     await page.click('[data-act="discard"]');
+    await page.waitForSelector('.hsp-modal [data-m="delete"]');
+    var t = await text(page, '.hsp-modal');
+    ok(/The draft for invoice has 3 saved versions\. You have version 3 open\./.test(t), 'dialog text: ' + t);
+    ok(/This version \(version 3\)The other versions stay\. Version 2 becomes the latest\./.test(t), 'this version: ' + t);
+    ok(/All 3 versionsThe draft is deleted for every user/.test(t) && /Your unsaved changes are dropped\./.test(t), 'all versions and unsaved note');
+    ok(await page.$eval('.hsp-modal input[value="one"]', function (i) { return i.checked && document.activeElement === i; }), 'This version is selected and focused');
+    await dash.screenshot('e2e-06-delete-version');
+    await page.click('.hsp-modal [data-m="delete"]');
+    await waitText(page, '.hsp-msg', /Version 3 deleted\. Version 2 is the latest\./);
+    eq(dialogs.length, before, 'no browser confirmation');
+    eq(await drafts(), [['p.invoice.prod', 2, 3], ['p.invoice.prod~1', 1, null]], 'records');
+    await page.waitForFunction(function () { return document.querySelectorAll('select[data-f="version"] option').length === 2; });
+    eq(await versionList(), ['2 (latest)', '1'], 'version list');
+    ok(/stage=two/.test(await page.$eval('input[data-f="labels"]', function (i) { return i.value; })), 'version 2 is open');
+    ok(/Saved draft, version 2\./.test(await text(page, '.hsp-state')), 'state line');
+    eq(await rowCount(page), 14, 'rows');
+  });
+
+  await check('an older version is deleted on its own, and a deleted number is not used again', async function () {
+    await page.selectOption('select[data-f="version"]', '1');
+    await waitText(page, '.hsp-state', /Version 1, read-only\. The latest is version 2\./);
+    eq(await text(page, '[data-act="discard"]'), 'Delete\u2026', 'button');
+    await page.click('[data-act="discard"]');
+    await page.waitForSelector('.hsp-modal [data-m="delete"]');
+    var t = await text(page, '.hsp-modal');
+    ok(/You have version 1 open\./.test(t) && /This version \(version 1\)The other versions stay\.All 2 versions/.test(t), 'dialog: ' + t);
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('.hsp-modal', { state: 'detached' });
+    eq((await drafts()).length, 2, 'Escape deletes nothing');
+    await page.click('[data-act="discard"]');
+    await page.click('.hsp-modal [data-m="delete"]');
+    await waitText(page, '.hsp-msg', /^Version 1 deleted\.$/);
+    await waitText(page, '.hsp-state', /Saved draft, version 2\./);
+    eq(await drafts(), [['p.invoice.prod', 2, 3]], 'records');
+    eq(await versionList(), ['2 (latest)'], 'version list');
+    eq(await text(page, '[data-act="discard"]'), 'Delete draft', 'one version left');
+    await page.click('[data-act="savenew"]');
+    await waitText(page, '.hsp-msg', /Saved as version 4\. Version 2 is kept, read-only\./);
+    eq(await drafts(), [['p.invoice.prod', 4, 4], ['p.invoice.prod~2', 2, null]], 'version 3 is not used again');
+  });
+
+  await check('Delete all versions removes the draft and rebuilds from the map', async function () {
+    var before = dialogs.length;
+    await page.waitForFunction(function () { return document.querySelectorAll('select[data-f="version"] option').length === 2; });
+    await page.click('[data-act="discard"]');
+    await page.check('.hsp-modal input[value="all"]');
+    await page.click('.hsp-modal [data-m="delete"]');
     await waitText(page, '.hsp-msg', /Draft deleted/);
-    ok(dialogs.length === before + 1 && /Delete the saved draft for invoice/.test(dialogs[dialogs.length - 1]), 'confirmation asked');
-    var kv = await page.evaluate(function () { return window.__HS_MOCK__.kvDump(); });
-    eq((kv.hs_adm_policy_drafts || []).length, 0, 'records left');
+    eq(dialogs.length, before, 'no browser confirmation');
+    eq(await drafts(), [], 'records left');
     eq(await rowCount(page), 14, 'rows after rebuild');
     eq(await page.$eval('input[data-f="name"]', function (i) { return i.value; }), 'invoice-zero-trust', 'name kept');
+    eq(await page.$$eval('select[data-f="version"]', function (x) { return x.length; }), 0, 'no version list');
+    eq(await text(page, '[data-act="discard"]'), 'Discard changes', 'button');
   });
 
   await check('Include denied flows adds the denied dependency', async function () {

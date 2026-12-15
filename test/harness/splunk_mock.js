@@ -609,6 +609,11 @@
     try { global.localStorage.setItem(KV_STORAGE_KEY, JSON.stringify(store)); } catch (e) { kvFallback = store; }
   }
   function kvFailing() { return MOCK.kvFail != null ? !!MOCK.kvFail : !!cfg().kvFail; }
+  // Collections the user may read but not write, as Splunk answers a role without write access: true for every one.
+  function kvReadOnly(coll) {
+    var ro = MOCK.kvReadOnly != null ? MOCK.kvReadOnly : cfg().kvReadOnly;
+    return ro === true || (isArray(ro) && ro.indexOf(coll) >= 0);
+  }
 
   function kvEq(a, b) {
     if (isArray(a) && !isArray(b)) return a.some(function (x) { return sameValue(x, b); });
@@ -694,6 +699,11 @@
     if (kvFailing()) return fail(503, 'KV Store is disabled');
     if (segs[2] !== 'data' || !segs[3]) return null; // collection config etc.: generic handling
     var coll = segs[3], key = segs.slice(4).join('/');
+    if (method !== 'GET' && kvReadOnly(coll)) {
+      var c = cfg();
+      return fail(403, 'User \'' + (c.user || 'alice') + '\' with roles { ' + (c.roles || ['user']).join(', ') + ' } cannot write: /nobody/' + (c.app || 'hypershield_adm') +
+        '/collections/' + coll + ' { read : [ * ], write : [ admin, power, sc_admin ] }, export: app, removable: no');
+    }
     var store = kvRead();
     var list = store[coll] || [];
     function needJson(kind) {
@@ -1379,4 +1389,5 @@
     }
   });
   if (!('kvFail' in MOCK)) MOCK.kvFail = undefined;
+  if (!('kvReadOnly' in MOCK)) MOCK.kvReadOnly = undefined;
 })(window);

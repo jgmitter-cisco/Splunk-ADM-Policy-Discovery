@@ -1,5 +1,41 @@
 # Changelog
 
+## hypershield_adm 1.3.0 (build 28), hs-goflow2 1.0.2
+
+### Added
+
+**Replay tab**
+* A Replay tab on ADM Map checks a policy against the flows Splunk already holds. Every host pair and port in the map's time range is decided with the policy's rules: the first matching rule decides, and a flow no rule matches is denied. Four tiles compare the result with what the DPU did: would be denied, would be allowed, no change allowed, no change denied.
+* Splunk does the matching. The browser compiles the policy into three lookup files private to the user (`outputlookup create_context=user`) and starts one search job over the data the map reads, so no flow rows pass through the browser. Progress shows while it runs, and Cancel stops it. On Splunk 10.6.2.5 in an emulated container, 1,000,000 host pairs and ports took 336 seconds, and Splunk's decisions matched the tab's own rule engine on a 10,000-row sample.
+* The tab lists the flows whose outcome would change, most flows first, with the rule that decided each one. The filter and the paging run in Splunk. Download CSV saves the list in files of up to 50,000 rows, with times in UTC.
+* Add to draft opens the rule editor with a denied flow filled in. Edit rule opens the rule that decided a flow. Keep denied records that a flow should stay denied, for every version of the draft, and the next replay leaves it out of the list.
+* The Policy tab shows the last replay of the open version: a line with the counts and Replay again, a Last replay column with the flows each rule decided, and a check that names rules that matched no flow.
+* Import policy file reads a policy in YAML or JSON, the request body for `POST /api/hs/v1/policies`, and an optional NOG file. The import is saved as a new draft under a name no saved policy has, so it never replaces one, and replays at once. It covers the application or prefixes set on the map.
+* A replay of unsaved changes is not saved. It is saved with the version when the changes are saved as they were replayed.
+* KV store collection `hs_adm_replays`, with a lookup definition of the same name, for replay summaries and kept-denied flows. Read for everyone, write for admin, power and sc_admin.
+
+**Draft versions**
+* Every saved draft has numbered versions. Save draft writes over the latest version. Save as new version keeps it, read-only, and saves the rules as the next number. The Version list opens older versions read-only.
+* Delete removes the open version. With two or more versions it asks whether to delete that version or all of them. Version numbers are never reused.
+* Drafts saved by 1.2 open as version 1.
+
+**Third-party code**
+* js-yaml 3.15.1 (MIT License) reads imported YAML, with its failsafe schema so every value stays a string. 3.15.0 and later fix CVE-2026-59869. One change to its module wrapper keeps Splunk Web's module loader from logging errors; `THIRD-PARTY-NOTICES.txt` gives both SHA-256 sums.
+
+### Changed
+
+* `hs_adm_pairs(4)` also returns `first_seen` and `last_seen`, the first and last summary bucket or policy log of each row.
+* The map's description names the Replay tab, and the app description mentions the replay.
+* Build number 28, so browsers fetch the new static files.
+
+### Tests
+
+* `test/e2e/replay_e2e.js`, 18 checks in the harness, with a stand-in for Splunk's side of a replay (`test/fixtures/replay_engine.js`): replay, review, filter, Keep denied, Add to draft, versions, the Policy tab's line and column, CSV, import, a failed search, Cancel, dropping unsaved changes, and a user who cannot write to the collections.
+* 14 new unit tests: versions and keys, imports in YAML and JSON, YAML safety, NOG files, and the compiled replay against the rule engine on more than 5,000 flows.
+* `policy_e2e.js` and `edge_e2e.js` check versions and deletion: Save as new version, read-only older versions, deleting one version or all, a deleted number not reused, and a 1.2 draft opened as version 1. They grew from 41 to 45 and from 7 to 8 checks.
+* The harness can make the KV store read-only for a collection (`kvReadOnly`), as for a role without write access.
+* AppInspect 4.4.1, tags cloud, private_victoria and private_classic: no failures, errors or future failures, and the same five warnings as 1.2.1.
+
 ## hypershield_adm 1.2.1 (build 21), hs-goflow2 1.0.2
 
 ### Changed

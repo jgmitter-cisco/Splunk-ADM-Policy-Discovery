@@ -4,6 +4,8 @@ An application dependency map (ADM) for Cisco Hypershield, built in Splunk from 
 
 The Policy tab turns one application's dependencies into an ordered list of allow rules between NOGs: a zero-trust allow-list you can edit, keep as a draft in Splunk and download as the Hypershield REST API request body, in YAML or JSON. With All applications, it builds the same kind of policy for every dependency in the map's VRF and prefixes, for networks whose applications nobody has named yet.
 
+The Replay tab tests a policy on traffic Splunk has already recorded. For every host pair and port in the map's time range, it shows whether the policy would allow or deny the traffic, next to what the DPU did. Replay the Policy tab's draft or a policy file you import, fix rules from the results, and save them as a new version.
+
 ![ADM Map in Splunk 10.6.2.5](docs/screenshots/live-01-map-1.1.0.png)
 
 ## Contents
@@ -19,6 +21,9 @@ The Policy tab turns one application's dependencies into an ordered list of allo
   * [Time ranges of 30 days and more](#time-ranges-of-30-days-and-more)
 * [Build a policy](#build-a-policy)
   * [A policy for a VRF and its prefixes](#a-policy-for-a-vrf-and-its-prefixes)
+* [Replay a policy against past flows](#replay-a-policy-against-past-flows)
+  * [Review the results](#review-the-results)
+  * [Import a policy file](#import-a-policy-file)
 * [Upload a policy to Hypershield](#upload-a-policy-to-hypershield)
 * [Scale out ingestion](#scale-out-ingestion)
 * [Caveats](#caveats)
@@ -32,14 +37,14 @@ The Policy tab turns one application's dependencies into an ordered list of allo
 
 | Path | What it is |
 |---|---|
-| `hypershield_adm/` | The Splunk app: indexes, parsing, the 15-minute edge summary, the map with its Policy tab, the Setup page and the context refresh |
+| `hypershield_adm/` | The Splunk app: indexes, parsing, the 15-minute edge summary, the map with its Policy and Replay tabs, the Setup page and the context refresh |
 | `hs-goflow2/` | The IPFIX collector: goflow2 v2.2.7 with the DPU field mapping, as a systemd service or a container, plus `export_nogs.sh` for the CSV context source |
-| `dist/` | Release packages `hypershield_adm-1.2.1.tgz` and `hs-goflow2-1.0.2.tgz`, with `SHA256SUMS`. `build.sh` rebuilds them from the folders above |
+| `dist/` | Release packages `hypershield_adm-1.3.0.tgz` and `hs-goflow2-1.0.2.tgz`, with `SHA256SUMS`. `build.sh` rebuilds them from the folders above |
 | `demo/` | Scripts for a throwaway Splunk on Podman, a demo data loader, test NOGs and an AppInspect runner |
 | `test/` | Unit tests, browser tests and the dashboard test harness. `package.json` holds the npm scripts and the Playwright version for them |
 | `docs/screenshots/` | Screenshots from Splunk 10.6.2.5 |
 | `CHANGELOG.md`, `TESTING.md` | Release notes, and the test report with the AppInspect results |
-| `LICENSE` | The Cisco Sample Code License, Version 1.1. Both package folders carry a copy |
+| `LICENSE` | The Cisco Sample Code License, Version 1.1. Both package folders carry a copy. `hypershield_adm/THIRD-PARTY-NOTICES.txt` covers js-yaml, which the app bundles under the MIT License |
 
 This is Cisco Sample Code under the Cisco Sample Code License, Version 1.1, which is not an open source license. See [License](#license).
 
@@ -55,7 +60,7 @@ flowchart LR
   SYS --> LOGS[("index hypershield")]
   API["Hypershield REST API<br/>or CSV export"] -- "context refresh" --> NOG["hs_nog_members lookup"]
   NB["NetBox"] -- "context refresh" --> IPN["hs_ip_names lookup"]
-  SUM --> MAP["ADM Map and Policy tab"]
+  SUM --> MAP["ADM Map, Policy and Replay tabs"]
   LOGS --> MAP
   NOG --> MAP
   IPN --> MAP
@@ -67,16 +72,18 @@ flowchart LR
 3. The DPU syslog `FWPOLICY` records give the policy name and verdict for each dependency, and add hops that were seen only in the policy logs. The map reads the edge summary and the policy logs in one search pass.
 4. The context refresh, a scripted input that checks every minute, loads the NOGs from the Hypershield REST API or a CSV export, and host names from NetBox, into lookups.
 5. ADM Map names every endpoint: a NOG in the same VRF, then a NOG valid in any VRF, then a NetBox name, then the bare IP.
+6. The Replay tab writes a compiled copy of a policy to lookup files private to the user, then runs one search over the data the map reads and decides every host pair and port with it.
 
 ## Requirements
 
 * Splunk Enterprise 9.x or 10.x. On Splunk 10.2 and later the context refresh runs on Python 3.13 or 3.14 (`python.required` in `inputs.conf`); earlier versions use their default Python 3.
 * Splunk Cloud: install it as a private app after vetting. The map is a classic dashboard with its own JavaScript. [TESTING.md](TESTING.md) has the AppInspect results. The app has not been tested on a Splunk Cloud stack.
-* The KV store running on the search head, for policy drafts.
+* The KV store running on the search head, for policy drafts and replay summaries.
 * A Linux host for the collector. The simplest layout puts it on the Splunk server. In a distributed deployment, run it on a universal forwarder.
 * Hypershield sending IPFIX to the collector and DPU syslog to Splunk. See [Send Hypershield data to Splunk](#send-hypershield-data-to-splunk).
 * Optional: NetBox with a read-only API token, and the Hypershield public REST API with an OIDC client for the NOGs.
 * To upload policies: a Timescape API identity in the `policy_manager` or `admin` group. A read-only role gets HTTP 403 on any change.
+* To replay a policy: the `output_file` capability, which Splunk's default `user` role has. Saving drafts, replay summaries and Keep denied choices needs write access to the app's KV store collections, which admin, power and sc_admin have by default.
 
 ## Try it on a laptop with Podman
 
@@ -121,7 +128,7 @@ bash load-demo-data.sh
 
 ### Single Splunk server
 
-1. **Install the app.** In Splunk Web go to Apps, Manage Apps, Install app from file, and upload `dist/hypershield_adm-1.2.1.tgz`. Restart Splunk if it asks.
+1. **Install the app.** In Splunk Web go to Apps, Manage Apps, Install app from file, and upload `dist/hypershield_adm-1.3.0.tgz`. Restart Splunk if it asks.
 2. **Install the collector** on the same server:
    ```
    tar xzf hs-goflow2-1.0.2.tgz && cd hs-goflow2
@@ -161,19 +168,24 @@ On a search head cluster, `server.conf` replicates `hs_adm.conf` (the Setup sett
 
 Secrets are stored encrypted in Splunk under `storage/passwords`, realm `hypershield_adm`, and never in the app's files.
 
-### Upgrade from 1.2.0
+### Upgrade from 1.2.0 or 1.2.1
 
-Upload `hypershield_adm-1.2.1.tgz` with Install app from file and tick Upgrade app. 1.2.1 adds the license file and the license headers, and its README names the new repository. Nothing else changes, so settings, secrets, lookups and drafts stay as they are. The collector can stay on 1.0.1: 1.0.2 differs only in its license file and headers.
+Upload `hypershield_adm-1.3.0.tgz` with Install app from file and tick Upgrade app. Settings, secrets, lookups and drafts stay:
+* A draft saved by 1.2 opens as version 1. Its first new version is version 2.
+* 1.3.0 adds the KV store collection `hs_adm_replays` and a lookup definition of the same name. If the Replay tab or the Policy tab says the collection does not exist, restart Splunk.
+* The collector can stay on 1.0.1 or 1.0.2. 1.0.2 differs only in its license file and headers.
+
+On Splunk 10.6.2.5, the last test upgrade, from one 1.3.0 build to the next through REST, took effect without a restart: after a page reload, the new scripts loaded from the new build's path. Whether the first upgrade from 1.2.1 needs a restart before the new collection exists was not checked.
 
 ### Upgrade from 1.1.0
 
-Upload `hypershield_adm-1.2.1.tgz` with Install app from file and tick Upgrade app. Settings, secrets, lookups and drafts stay. Two things to check if you changed the app by hand:
+Upload `hypershield_adm-1.3.0.tgz` with Install app from file and tick Upgrade app. Settings, secrets, lookups and drafts stay. Two things to check if you changed the app by hand:
 * `hs_adm_policy_logs` must stay plain search terms, such as `index=hypershield "[FWPOLICY]"`, with no pipe. The map search now starts with it. The Setup page writes it in that form.
 * If your own searches call `` `hs_adm_pairs("prod")` `` after a pipe, drop the pipe: the macro now starts with its search terms, and Splunk adds `search` in front.
 
 ### Upgrade from 1.0.0
 
-1. Upload `hypershield_adm-1.2.1.tgz` with Install app from file and tick Upgrade app.
+1. Upload `hypershield_adm-1.3.0.tgz` with Install app from file and tick Upgrade app.
 2. On the Setup page press Save and refresh now. The refresh adds a namespace column to the NOG lookup. Until it runs, the Policy tab skips its namespace check.
 3. If you use the CSV export, also copy the new `hs-goflow2/export_nogs.sh`, which writes a fourth column, `namespace`. Old files still load.
 
@@ -348,6 +360,13 @@ The checks do not cover the other capacity limits on p.167: source prefixes, des
 
 **Drafts.** Save draft keeps the draft in the KV store, one per application and VRF, or one per VRF and prefix set for a policy built with All applications, with who saved it and when, and the prefixes it was built from. When the map shows other prefixes or the whole VRF, the status line says so. Everyone can open a draft; the admin, power and sc_admin roles can save and delete. Other users see the reason when Save fails.
 
+**Versions.** Every saved draft has numbered versions, all with the same policy name:
+* Save draft writes over the latest version.
+* Save as new version keeps the latest version as it was, read-only, and saves your rules as the next number.
+* The Version list opens an older version, read-only. Save draft is off there. Save as new version makes a copy of it the latest version.
+* Delete removes the version you have open. With two or more versions it asks whether to delete that version or all of them. A deleted version's number is never used again, so a number always means the same rules.
+* A draft saved by 1.2 counts as version 1.
+
 When you reopen a draft, the tab lists the dependencies in the current map data that the draft does not allow:
 * Proposed NOGs are compared by their hosts, not their names. A new host is listed even when a fresh build would give its group a name the draft already uses.
 * Add them appends rules for them. A group whose name the draft uses for other hosts gets a new name.
@@ -371,6 +390,75 @@ When nobody knows the applications yet, leave the Application list on All applic
 * A whole VRF can need more rules than one policy should hold. The checks warn above 1,000 rules and stop the export above 4,096 (p.167).
 
 ![The policy for VRF prod and source 10.20.0.0/16, built with All applications on Splunk 10.6.2.5](docs/screenshots/live-12-vrf-policy.png)
+
+## Replay a policy against past flows
+
+The Replay tab tests a policy on traffic Splunk has already recorded. It takes every host pair and port on the map, in its VRF, prefixes and time range, and decides each one with the policy's rules. Then it sets that beside what the DPU did. Run it before an upload to see what the policy would block.
+
+![The Replay tab on Splunk 10.6.2.5. Version 3 of invoice-zero-trust would deny two host pairs on TCP 80 that the DPU allows today](docs/screenshots/live-15-replay-tab.png)
+
+1. On ADM Map, set the VRF, the application or the prefixes, and the time range, and press Submit.
+2. Open the Replay tab. Policy to replay lists the Policy tab's draft for those inputs, and every policy imported before.
+3. Press Replay. The status line shows Splunk's progress, and Cancel stops the search.
+
+Four tiles count the result in host pairs and ports, flows and bytes. A host pair seen on TCP 80 and on TCP 443 counts twice.
+
+| Tile | The DPU today | This policy |
+|---|---|---|
+| Would be denied | Allowed | Denied |
+| Would be allowed | Denied | Allowed |
+| No change: allowed | Allowed | Allowed |
+| No change: denied | Denied | Denied |
+
+**Which flows are checked**
+* The Policy tab's draft keeps its own scope: its application in its VRF or, for a policy built with All applications, its VRF and prefixes.
+* An imported policy covers the application, or the VRF and prefixes, set on the map when you replay it.
+* The Row limit does not apply. The replay reads every host pair and port in the time range.
+
+**How a flow is decided**
+* Rules are checked in order, and the first enabled rule that matches decides. A rule matches when the client is in one of its sources, the server is in one of its destinations, and the protocol and port are in its list. A rule with All traffic matches any protocol. ICMPv6 counts as ICMP, as in the export.
+* A flow that no rule matches is denied, as the Hypershield default rule denies it (p.187).
+* NOG members come from the NOG lookup as it is now, not as it was when the flow ran. The draft's proposed NOGs, or an import's NOG file, take precedence over the lookup. A NOG name found in neither holds no hosts, and the tab names it.
+* The DPU today is Denied when the latest DPU policy log for the host pair and port says deny, or one of its flow records says dropped. Everything else counts as allowed, including traffic with flow records and no policy log.
+* "First match decides" is how this app reads the guide's description of shadowed rules (p.192). The guide does not describe the matching algorithm itself.
+
+**How it runs**
+* The browser compiles the policy into three lookup files private to you, under `etc/users/<user>/hypershield_adm/lookups/` (`outputlookup create_context=user`). Then it starts one Splunk search over the data the map reads. No flow rows pass through the browser.
+* A replay replaces the files of the previous replay on the same page, and deletes your replay files older than six hours.
+* `outputlookup` needs the `output_file` capability, which Splunk's default user role has. Splunk lists `outputlookup` among its risky commands. The replay runs it through the REST API, not from a dashboard panel, and on Splunk 10.6.2.5 no risky-command warning appeared.
+* Splunk keeps a replay's rows for four hours. After that the Policy tab still shows the counts, and Replay again lists the rows.
+* Speed on Splunk 10.6.2.5, in an emulated x86 container on an Apple Silicon Mac: a replay of 1,000,000 host pairs and ports took 336 seconds. The map's own search over the same rows took 156 seconds, so the matching added about three minutes. On 10,000 of those rows, Splunk's decisions matched the tab's own rule engine on every row. Writing 42,413 lookup rows took about 2 seconds. An indexer tier will give different times.
+
+### Review the results
+
+Below the tiles, the tab lists the flows whose outcome would change, most flows first. Would be denied is at the top. Would be allowed follows, folded when it has more than 20 rows. Each row shows the consumer and the provider, the protocol and port, flows and bytes, first and last seen, the rule that decided it or Default deny, and what the DPU did. The filter matches names, addresses and ports, and runs in Splunk. A page holds 100 rows.
+
+Each row offers what fits it:
+* **Add to draft**, on a flow that only the default rule denies, opens the rule editor with the flow filled in: an allow rule from the consumer's group to the provider's group. A side with no NOG gets a proposed NOG for its address. The rule goes to the end of the policy.
+* **Edit rule**, on a flow a rule decided, opens that rule in the editor.
+* **Keep denied**, on a flow that would be denied, records that it should stay denied. The choice holds for every version of the draft: the next replay leaves the flow out of the list, Show kept denied brings it back, and Undo takes the choice back.
+
+Changes go to the policy you replayed, and for the Policy tab's draft the Policy tab shows them too. Save as new version keeps them, and Replay again shows their effect. Download CSV saves the rows the list shows, in files of up to 50,000 rows, since Splunk's REST API returns at most 50,000 rows a request. Times in the CSV are UTC, to the minute. A flow record's time is the start of its 15-minute summary bucket.
+
+The Policy tab shows the last replay of the version you have open:
+* A line with when it ran, who ran it, the counts, and the buttons Open Replay tab and Replay again. A rule that matched no flow is named there and in the checks, as one you may not need. When the rules change after a replay, the line says so.
+* A Last replay column with the flows each rule allowed or denied.
+
+A replay of unsaved changes stays on the page and is not saved. When you save the changes as they were replayed, with Save draft or Save as new version, the replay is saved with that version.
+
+![The Policy tab with the Last replay line and column, on Splunk 10.6.2.5](docs/screenshots/live-16-replay-policy-tab.png)
+
+### Import a policy file
+
+Import policy file reads a policy that this Splunk did not build, such as the body of an earlier upload or a policy written by hand.
+* **Policy file.** YAML or JSON with the request body for `POST /api/hs/v1/policies`, as the Policy tab downloads it. A YAML stream or a list may hold other documents, but only one policy.
+* **NOG file, optional.** The network object groups the policy names, as the Policy tab's NOG download writes them: one YAML document or one JSON array item per group. Without it, names resolve from the NOG lookup, and the dialog names the ones it cannot find.
+* The import is saved in Splunk as a new draft with a name no saved policy has. A name in use gets `-2`, `-3` and so on, so an import never replaces a saved policy. Pick it again later in Policy to replay, add rules from its results, and keep them with Save as new version.
+* It covers the application, or the VRF and prefixes, set on the map, and the dialog says which.
+* YAML is read with js-yaml 3.15.1 and its failsafe schema, which keeps every value a string, so `12:30` and `yes` stay as written. The app checks each field itself. js-yaml 3.15.0 and later have the fix for CVE-2026-59869, a slow parse of chained merge keys.
+* Importing needs write access to the drafts collection. Without it, the dialog says so and saves nothing.
+
+![Importing a policy file and its NOG file](docs/screenshots/live-17-replay-import.png)
 
 ## Upload a policy to Hypershield
 
@@ -483,12 +571,19 @@ The SC4S documentation recommends no load balancer between the syslog sources an
 * The prefix fields take addresses and prefixes, not NOG or host names.
 * The demo data has no DPU policy logs.
 
+**Replay**
+* A replay judges past flows with today's NOG members. A host that joined or left a group during the time range is judged by the group it is in now.
+* The DPU today counts traffic with no policy log as allowed, unless a flow record says dropped. Without DPU policy logs in Splunk, almost every flow counts as allowed today.
+* The replay checks one policy on its own. It does not model other policies on the same VRF, or how Hypershield orders separate policies, which the guide does not describe.
+* The replay time on the Replay tab and the Policy tab is in your browser's time zone. The flow range is in Splunk's time zone, as on the map. Both carry their offset from UTC.
+* The CSV links of one list stop at 40 files, 2,000,000 rows.
+
 **Splunk**
 * **Export ‣ Export PDF** produces an empty page for ADM Map. Splunk generates that PDF on the server without the dashboard's JavaScript. Its PDF generation does not support forms, the dark theme or custom visualizations, and ADM Map is a dark-theme form drawn by its own JavaScript. Splunk also lists PDF export from classic Simple XML dashboards as deprecated since 9.4.0. Use the app's **PDF report** button, or **Export ‣ Print**, instead. Schedule PDF Delivery uses the same server-side PDF generation.
 * The dashboard is classic Simple XML with custom JavaScript, which Dashboard Studio does not run.
 * In 1.1.0, a crafted link to ADM Map could add SPL to the map search through the VRF value, and the search ran as whoever opened the link. 1.2.0 checks the VRF and the prefix fields before they reach the search, and the macros check them again. Upgrade 1.1.0 installations.
 * Run `` `hs_adm_pairs(...)` `` without a leading pipe. Splunk adds `search` in front of it.
-* Splunk Cloud installs the app only after vetting. AppInspect 4.4.1 reports no failures for the cloud, private_victoria and private_classic tags. The app has not been run on a Splunk Cloud stack.
+* Splunk Cloud installs the app only after vetting. AppInspect 4.4.1 reports no failures for 1.3.0 with the cloud, private_victoria and private_classic tags; [TESTING.md](TESTING.md#appinspect) has the results of each release. The app has not been run on a Splunk Cloud stack.
 * Tested on Splunk 10.6.2.5. Other versions in the requirements have not been tested.
 * The context refresh was tested on Python 3.13; 3.14 has not been tested.
 * Browsers tested: Chromium and the browser built into the Claude desktop app. Firefox and Safari have not been tested.
@@ -526,6 +621,12 @@ The SC4S documentation recommends no load balancer between the syslog sources an
 | Policy tab says the collection `hs_adm_policy_drafts` does not exist | Splunk has not created it from the app's `collections.conf` yet. Restart Splunk after installing or upgrading the app |
 | Save says it needs write access | Give the role write permission on the `hs_adm_policy_drafts` collection, or save as an admin, power or sc_admin user |
 | The policy has fewer rules than the map has lines | Lines from several tiers to one service merge into one rule, denied flows are left out, and protocols without a `protoPorts` form are listed in the checks |
+| The Replay tab could not write the replay's lookup files | The role needs the `output_file` capability, which Splunk's default user role has |
+| The replay summary was not saved, or Keep denied fails | The role cannot write to the `hs_adm_replays` collection. Give it write permission there, or replay as an admin, power or sc_admin user. The replay itself still runs and lists its results |
+| An imported policy cannot be saved | The role cannot write to the `hs_adm_policy_drafts` collection. Same fix as for Save |
+| The review list says the replay's rows are no longer in Splunk | Splunk keeps them for four hours. Press Replay again |
+| The Replay tab says a NOG matches no hosts | The name is in neither the NOG lookup nor the draft's proposed NOGs or the imported NOG file. Add the NOG file to the import, or create the NOG in Hypershield and run the context refresh |
+| The Last replay line says the draft changed after the replay | The rules changed since. Press Replay again to update the counts |
 
 ## Objects the app creates
 
@@ -535,8 +636,9 @@ The SC4S documentation recommends no load balancer between the syslog sources an
 | Source types | `hs:ipfix:json`, `hs:adm:refresh` |
 | Scheduled search | `Hypershield ADM - 15m edge summary` |
 | Macros | `hs_adm_flow_index`, `hs_adm_summary_index`, `hs_adm_policy_logs`, `hs_adm_enrich`, `hs_adm_pairs(1)` (the whole VRF), `hs_adm_pairs(4)` (VRF, source prefixes, destination prefixes, direction), `hs_adm_scope(3)`, `hs_adm_in(2)` |
-| Lookups | `hs_nog_members` (with a namespace column since 1.1.0), `hs_ip_names`, `hs_app_map` (created and rebuilt by the context refresh, kept across upgrades), and `hs_adm_policy_drafts` over the KV store |
-| KV store collection | `hs_adm_policy_drafts`, one record per application and VRF, or per VRF and prefix set (`_key` `s.<vrf>.<hash>`, with `kind`, `scope_key` and `scope` fields). Read for everyone, write for admin, power and sc_admin |
+| Lookups | `hs_nog_members` (with a namespace column since 1.1.0), `hs_ip_names`, `hs_app_map` (created and rebuilt by the context refresh, kept across upgrades), and `hs_adm_policy_drafts` and `hs_adm_replays` over the KV store |
+| KV store collections | `hs_adm_policy_drafts`: one draft per application and VRF, or per VRF and prefix set (`_key` `s.<vrf>.<hash>`, with `kind`, `scope_key` and `scope` fields), and imported policies (`_key` `i.<time>.<random>`, `kind` `import`). The latest version keeps the draft's key, and each older version is a copy under `<key>~<version>`. `hs_adm_replays`: the last replay of each draft version (`_key` `r.<draft key>~<version>`) and the flows kept denied (`k.<hash>`). Both are read for everyone, write for admin, power and sc_admin |
+| Replay lookup files | Private to the user who replays, in `etc/users/<user>/hypershield_adm/lookups/`: `hs_adm_replay_<page>_m.csv`, `_p.csv` and `_k.csv`. Replaced at the next replay on the same page, and deleted after six hours |
 | Inputs | File monitor on `/var/log/goflow2/flows.json`, scripted input `hs_adm_refresh.py` |
 | Settings | `hs_adm.conf`, replicated across a search head cluster by `server.conf` |
 
@@ -552,6 +654,7 @@ node test/e2e/policy_e2e.js                       # map and Policy tab in a brow
 node test/e2e/edge_e2e.js                         # failure paths
 node test/e2e/fallback_e2e.js                     # the map still works if the Policy tab cannot load
 node test/e2e/scope_e2e.js                        # prefix inputs, Submit, row limit, grouping, draw limit, VRF policy, exports
+node test/e2e/replay_e2e.js                       # Replay tab: replay, review, import, versions, a user without write access
 ```
 
 `build.sh` needs GNU tar for reproducible archives. On macOS, install it with `brew install gnu-tar`, and the script uses `gtar`.
@@ -569,6 +672,8 @@ It is not an open source license. A short summary, where the license text decide
 * Cisco keeps ownership of the code.
 * Cisco TAC does not support it, and it is not tested for quality or performance.
 
+The app bundles js-yaml 3.15.1 as `hypershield_adm/appserver/static/js-yaml.js`. It keeps its own MIT License, and has one change to its module wrapper; `hypershield_adm/THIRD-PARTY-NOTICES.txt` has the license and the details.
+
 goflow2, which `hs-goflow2/install.sh` downloads and the container option pulls as an image, is a separate project under the BSD 3-Clause License and is not part of this repository.
 
 ## Sources
@@ -585,3 +690,5 @@ goflow2, which `hs-goflow2/install.sh` downloads and the container option pulls 
 * Podman: [Podman 5.6 Released: Rosetta Status Update](https://blog.podman.io/2025/08/podman-5-6-released-rosetta-status-update/) and [Troubleshooting Podman on macOS](https://podman-desktop.io/docs/troubleshooting/troubleshooting-podman-on-macos).
 * Cisco: [Cisco Sample Code License](https://developer.cisco.com/docs/licenses), and Cisco's [CiscoSE/cisco-sample-code](https://github.com/CiscoSE/cisco-sample-code) repository, whose version 1.1 files are the source of `LICENSE` and the file headers.
 * goflow2's license: [pkg.go.dev](https://pkg.go.dev/github.com/netsampler/goflow2) lists it as BSD-3-Clause.
+* Replay: Splunk's [outputlookup](https://help.splunk.com/en/splunk-enterprise/search/spl-search-reference/10.0/search-commands/outputlookup) (`create_context=user` and the per-user lookups directory), [Define roles on the Splunk platform with capabilities](https://docs.splunk.com/Documentation/Splunk/latest/Security/Rolesandcapabilities) (`output_file`), [SPL safeguards for risky commands](https://help.splunk.com/en/splunk-enterprise/administer/manage-users-and-security/9.4/best-practices-for-splunk-platform-security/spl-safeguards-for-risky-commands), and the REST API [search endpoints](https://docs.splunk.com/Documentation/Splunk/9.0.4/RESTREF/RESTsearch) (`search/v2/jobs/{search_id}/results`).
+* js-yaml: [the project](https://github.com/nodeca/js-yaml), and CVE-2026-59869 in the [GitHub advisory GHSA-52cp-r559-cp3m](https://github.com/nodeca/js-yaml/security/advisories/GHSA-52cp-r559-cp3m) and [NVD](https://nvd.nist.gov/vuln/detail/CVE-2026-59869), fixed in 3.15.0 and 4.3.0.

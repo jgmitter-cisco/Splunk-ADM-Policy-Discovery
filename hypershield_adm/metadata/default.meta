@@ -37,3 +37,7 @@ owner = nobody
 [collections/hs_adm_policy_drafts]
 access = read : [ * ], write : [ admin, power, sc_admin ]
 export = none
+
+[collections/hs_adm_replays]
+access = read : [ * ], write : [ admin, power, sc_admin ]
+export = none

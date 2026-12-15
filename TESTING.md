@@ -1,29 +1,30 @@
-# Test report for hypershield_adm 1.2.1 (build 21)
+# Test report for hypershield_adm 1.3.0 (build 28)
 
-1.2.1 was tested on 2026-12-15, 1.2.0 on 2026-12-14, and 1.1.0 on 2026-12-04, in three places:
+1.3.0 and 1.2.1 were tested on 2026-12-15, 1.2.0 on 2026-12-14, and 1.1.0 on 2026-12-04, in three places:
 
 | Where | What ran | Result |
 |---|---|---|
-| Linux workspace, headless Chromium | Unit tests and browser tests of the map, the prefix inputs and the Policy tab in a harness that imitates Splunk Web | All pass |
-| Splunk Enterprise 10.6.2.5 in a container on an Apple Silicon Mac | 1.2.1: the upgrade from 1.2.0, the map, the Policy tab, Setup, and how Splunk reads the files with their license headers. 1.2.0: the prefix inputs, the search macros, a crafted VRF link, time ranges up to 45 days, 65,000 policy-log flows, a backfill of the summary, the Submit button and Enter, the searching banner, the row limit up to 50,000, grouped hosts, the drawing limit, the policy for a VRF and its prefixes, the Policy tab and the PDF report. 1.1.0: install, upgrade from 1.0.0, Setup, context refresh, map, Policy tab, drafts, downloads, a read-only user | All pass, after the fixes listed below |
-| Splunk AppInspect 4.4.0 (1.0.0, 1.1.0) and 4.4.1 (1.2.0, 1.2.1), precert mode | Tags cloud, private_victoria and private_classic | No failures for 1.1.0, 1.2.0 and 1.2.1. See [AppInspect](#appinspect) |
+| Linux workspace, headless Chromium | Unit tests and browser tests of the map, the prefix inputs, the Policy tab and the Replay tab in a harness that imitates Splunk Web | All pass |
+| Splunk Enterprise 10.6.2.5 in a container on an Apple Silicon Mac | 1.3.0: the Replay tab with the Policy tab's draft and with an imported file, the review list, Add to draft, Keep denied, CSV, draft versions, the Policy tab's Last replay line and column, a user with only the `user` role, 1,000,000 host pairs and ports, and the upgrade from build 27 to 28. 1.2.1: the upgrade from 1.2.0, the map, the Policy tab, Setup, and how Splunk reads the files with their license headers. 1.2.0: the prefix inputs, the search macros, a crafted VRF link, time ranges up to 45 days, 65,000 policy-log flows, a backfill of the summary, the Submit button and Enter, the searching banner, the row limit up to 50,000, grouped hosts, the drawing limit, the policy for a VRF and its prefixes, the Policy tab and the PDF report. 1.1.0: install, upgrade from 1.0.0, Setup, context refresh, map, Policy tab, drafts, downloads, a read-only user | All pass, after the fixes listed below |
+| Splunk AppInspect 4.4.0 (1.0.0, 1.1.0) and 4.4.1 (1.2.0, 1.2.1, 1.3.0), precert mode | Tags cloud, private_victoria and private_classic | No failures for 1.1.0, 1.2.0, 1.2.1 and 1.3.0. See [AppInspect](#appinspect) |
 
 No Hypershield deployment was available, so the Hypershield side (telemetry export, the REST API, policy upload) was not tested. See [Not tested](#not-tested).
 
 ## Harness tests
 
-Node 22.23, Python 3.13 with PyYAML 6.0.3 and jsonschema 4.26, Playwright 1.63 with Chromium 158, qpdf and poppler 24.02. The harness in `test/harness/` runs the dashboard script without Splunk. It provides the require.js loader, `splunkjs/mvc`, the search manager, token models, the REST service and the KV store.
+Node 22.23, Python 3.13 with PyYAML 6.0.3 and jsonschema 4.26, Playwright 1.63 with Chromium 158, qpdf and poppler 24.02. The harness in `test/harness/` runs the dashboard script without Splunk. It provides the require.js loader, `splunkjs/mvc`, the search manager, token models, the REST service and the KV store. For the Replay tab, `test/fixtures/replay_engine.js` stands in for Splunk's side: it reads the tables the tab uploads, decides each fixture flow with them, and answers the job, results and post-process calls.
 
 | Suite | Checks | Result |
 |---|---|---|
-| Policy logic, prefix parsing, VRF policies and subnet groups (`test/unit/core.test.js`) | 50 | Pass |
+| Policy logic, prefix parsing, VRF policies, subnet groups, draft versions, imports and the replay compiler (`test/unit/core.test.js`) | 64 | Pass |
 | PDF writer, each file read back with qpdf, pdfinfo, pdftotext and pdfimages (`test/unit/pdf.test.js`) | 10 | Pass |
 | Context refresh (`test/unit/test_refresh.py`) | 5 | Pass |
-| Map and Policy tab in a browser (`test/e2e/policy_e2e.js`) | 41 | Pass |
-| Failure paths, one fresh page each (`test/e2e/edge_e2e.js`) | 7 | Pass |
+| Map and Policy tab in a browser, with draft versions (`test/e2e/policy_e2e.js`) | 45 | Pass |
+| Failure paths, one fresh page each, and a 1.2 draft (`test/e2e/edge_e2e.js`) | 8 | Pass |
 | Map keeps working when the Policy tab cannot load (`test/e2e/fallback_e2e.js`) | 1 | Pass |
 | Prefix inputs, Submit and Enter, the searching banner, the row limit, the Application list, grouped hosts, the drawing limit, the VRF policy, wrong entries, a crafted VRF value, the URL, YAML, drafts and the PDF report (`test/e2e/scope_e2e.js`) | 25 | Pass |
-| ES5 syntax of the dashboard scripts (`test/unit/es5check.js`) | 5 files | Pass |
+| Replay tab, with a stand-in for Splunk's side of a replay in `test/fixtures/replay_engine.js` (`test/e2e/replay_e2e.js`) | 18 | Pass |
+| ES5 syntax of the dashboard scripts and js-yaml (`test/unit/es5check.js`) | 7 files | Pass |
 
 The browser test loads modules the way stock require.js does, and ends with zero page errors and zero console errors.
 
@@ -97,6 +98,22 @@ The browser test loads modules the way stock require.js does, and ends with zero
 * With All applications the Policy tab offers the policy for the VRF and prefixes. Built, it is named `prod-10-20-0-0-16-allow`, labelled `scope=prod-10-20-0-0-16`, proposes `prod-10-20-0-0-16-clients`, `-clients-2` and `-internet`, and its YAML header reads "for every dependency on the map in VRF prod". Saved, the KV record has `_key` `s.prod.<16 hex digits>`, `kind` `scope`, `scope_key` `10.20.0.0/16|*|both` and the scope text. After a reload the button reads "Open the saved policy for ..."; an application overrides it; other prefixes offer a new policy.
 * Unit tests: the names of VRF policies for several prefix sets, IPv6 and long VRF names; draft keys per VRF and prefix set, with the FNV-1a test vectors for "a" and "foobar"; a whole-VRF policy with no own hosts and one DNS rule for several sources; /24 and /64 groups, their names, their check, and their kind and subnet kept in drafts and dropped when damaged.
 
+**Draft versions (1.3.0)**
+* Save draft, Save as new version (version 2, with version 1 kept read-only), an older version opened read-only, and Save as new version from it, which makes version 3.
+* Delete with one version, with several versions (This version, preselected, or All versions), deleting an older version, and deleting the latest, which makes the newest older version the latest. A deleted number is not used again: after version 3 is deleted, the next save is version 4.
+* A draft saved by 1.2, with no version fields, opens as version 1, and its next save is version 2.
+* Unit tests: version keys, the highest version a draft has had, free names for imports (`invoice-allow-2`, up to 63 characters), and import keys.
+
+**Replay (1.3.0)**
+* The compiled policy decides the same as the tab's own rule engine on more than 5,000 flows, with port and protocol variants, All traffic, deny rules, unknown NOGs, IPv6 and VRF-scoped NOGs (unit test). The search text holds a lookup per prefix length, the IPv6 checks and the output stage.
+* The uploads are cut into searches of 20,000 rows, joined with real newlines and tabs, and a value with a tab or newline is refused.
+* In the browser, against the stand-in engine: the Policy tab's draft is offered for the map's application; Replay writes the three files, runs one search and shows the totals; the list holds the flows the policy changes, most flows first; the filter runs as a post-process search on `search/v2/jobs/<sid>/results`; Keep denied and Undo; Add to draft adds an allow rule with the flow; Save as new version on the Replay tab saves the Policy tab's draft; replaying again allows the added flow and leaves the kept one out.
+* The Policy tab shows the last replay of the open version, its column and the rule that matched no flow, says when the draft changed, and Replay again runs a replay from it. A replay of unsaved changes is not written to the KV store, is saved with version 2 when those rules are saved, and is replaced by the saved replay when the changes are dropped.
+* CSV: the rows the list shows, with formulas neutralized, first and last seen in UTC to the minute, with and without kept flows.
+* Import: a YAML policy and its NOG file, the warning for NOGs found nowhere, a free name, a draft of kind `import`, the same totals as the draft it came from, and a rule added and saved as version 2.
+* A failed replay search and Cancel. A user who cannot write to the collections still replays, and is told that the summary, Keep denied and the import were not saved.
+* YAML: the failsafe schema keeps `yes`, `on`, `12:30` and dates as strings, `__proto__` and `constructor` stay ordinary names, a `!!js/function` tag and a duplicated key are refused, and js-yaml 3.15.1 stops the chain of 300 merge keys from CVE-2026-59869 at its merge-key limit. Policy and NOG files in YAML and JSON read back to the same rules, and wrong files get one message each.
+
 **Context refresh**
 * A 1.0.0 CSV without the namespace column still loads.
 * A CSV with the column, and the REST API path with paging, record namespaces.
@@ -104,6 +121,40 @@ The browser test loads modules the way stock require.js does, and ends with zero
 ## Live test on Splunk 10.6.2.5
 
 Splunk Enterprise 10.6.2.5, from the `splunk/splunk:latest` image, ran in Podman on an Apple Silicon Mac, under emulation because the image is x86-64 only. Pages were opened in the browser built into the Claude desktop app. Data: the Invoice demo from `demo/`.
+
+### 1.3.0
+
+Builds 22 to 28 were installed over 1.2.1 build 21 through REST (`POST /services/apps/local`, `update=true`). Splunk was restarted after builds 25 to 27 went in, which turned out not to be needed: build 28 went in without a restart. Data: the Invoice demo in VRF `prod`, Last 30 days, and for the scale test a synthetic index, `hs_replay_test`, with 1,000,000 host pairs and ports.
+
+| Check | Result |
+|---|---|
+| Replay of the Policy tab's draft, invoice-zero-trust version 1 (build 24) | 29 host pairs and ports: 1 would be denied (VRRP, protocol 112, between the two load balancers), 27 no change allowed, 1 no change denied. The three lookup files were written in about 3.5 s and the search ran in about 3 s |
+| Keep denied, then Undo (build 24) | The kept flow's record (`kind` `kept`, flow key `prod\|10.20.1.10\|10.20.1.11\|P/112`) was written, then deleted |
+| Add to draft on the VRRP flow (build 24) | The editor opened with All traffic from invoice-app-lb to invoice-app-lb, which became rule 14. A replay with that unsaved rule had 0 would be denied |
+| Save as new version on the Replay tab (build 24) | `p.invoice.prod` became version 2, with version 1 kept as `p.invoice.prod~1` |
+| An unsaved edit, replayed, then saved (build 25) | Rule 1 cut to TCP 443 on version 2. The replay showed 2 would be denied on TCP 80, 184 flows. Save as new version on the Replay tab made version 3, and the Policy tab showed that replay as the current one for version 3 |
+| The Policy tab (build 27) | The Last replay line, the column with the flows each rule allowed, and the version list `3 (latest)` |
+| Import (build 26) | A YAML policy of 14 rules and its NOG file of 3 groups, made from version 3. Before the NOG file, the dialog named the 3 NOGs it could not find. Saved as invoice-zero-trust-2, `kind` `import`, and replayed with the same totals as version 3: 2, 0, 26 and 1 |
+| CSV (build 26) | `invoice-zero-trust-2-replay-would-deny.csv` with the header and the 2 rows. Build 28 writes first and last seen in UTC to the minute |
+| A user with only the `user` role (builds 26 and 27) | The role has `output_file`. The replay ran with the same totals as admin. Its lookup files were private: owner `replaytest`, sharing `user`, in `etc/users/replaytest/hypershield_adm/lookups/`. Saving the summary, Keep denied and saving an import were refused with HTTP 403, and build 27 says so in one sentence each |
+| 1,000,000 host pairs and ports | 336 s for the replay. The map's own search over the same rows took 156 s under the same conditions. Totals: 394,862 would be denied, 6,195 would be allowed, 594,828 no change allowed, 4,115 no change denied, the same in every run. On 10,000 of the rows, Splunk's decisions and the tab's own rule engine agreed on every row. A run before the output stage was reworked took 670 s, on a busier Mac |
+| Writing the compiled policy | 42,413 lookup rows in about 2 s, in searches of up to 20,000 rows |
+| Upgrade from build 27 to 28 through REST, no restart | HTTP 200 in 2.7 s. After a reload the page loaded its scripts from `/en-US/static/@b07ce3b48d58.1-28/app/hypershield_adm/` (the `.1` comes from a `_bump` run during testing), with the build 28 code and view description. A replay, the CSV and the Policy tab's line worked |
+| Errors | None from the app. The page's only 404 is Splunk Web's own request for `conf-limits/structured_data_service` |
+
+Measured while the replay search was designed, on this container:
+
+| Approach | Time per row |
+|---|---|
+| CSV lookup matching three fields | about 420 µs |
+| CSV lookup on one combined key | about 37 µs |
+| CIDR lookup, 157 rows | about 40 µs |
+| CIDR lookup, 42,000 rows | about 200 µs |
+| A `like()` pattern built per row | about 250 µs |
+
+So the replay looks up one combined key per prefix length, and checks rule membership by splitting lists.
+
+Screenshots from these runs, build 27: `docs/screenshots/live-15-replay-tab.png`, `live-16-replay-policy-tab.png` and `live-17-replay-import.png`.
 
 ### 1.2.1
 
@@ -214,7 +265,7 @@ Screenshots from this run are in `docs/screenshots/`: the 1.0.0 map, the 1.1.0 m
 
 ## AppInspect
 
-Splunk AppInspect 4.4.0, and 4.4.1 for 1.2.0 and 1.2.1, `--mode precert`, run with `demo/appinspect.sh` on the Mac.
+Splunk AppInspect 4.4.0, and 4.4.1 for 1.2.0, 1.2.1 and 1.3.0, `--mode precert`, run with `demo/appinspect.sh` on the Mac.
 
 | Package | Tag | Failures | Errors | Warnings | Skipped | Passed |
 |---|---|---|---|---|---|---|
@@ -236,8 +287,13 @@ Splunk AppInspect 4.4.0, and 4.4.1 for 1.2.0 and 1.2.1, `--mode precert`, run wi
 | 1.2.1, build 21 | cloud | 0 | 0 | 5 | 1 | 136 |
 | 1.2.1, build 21 | private_victoria | 0 | 0 | 5 | 1 | 135 |
 | 1.2.1, build 21 | private_classic | 0 | 0 | 5 | 1 | 136 |
+| 1.3.0, build 28 | cloud | 0 | 0 | 5 | 1 | 136 |
+| 1.3.0, build 28 | private_victoria | 0 | 0 | 5 | 1 | 135 |
+| 1.3.0, build 28 | private_classic | 0 | 0 | 5 | 1 | 136 |
 
-The 1.0.0 failure is `check_scripted_inputs_python_required`: the scripted input did not set `python.required`. Build 13 added `hs_adm_pdf.js`, and no check flags it. Build 14 gives the same result. Build 20 of 1.2.0 (SHA-256 `96d5751802d93fa650b383012c4e12bf5164c7447eb50106f160bff1c4c2db28`) was checked on 2026-12-14, and build 21 of 1.2.1, the release in `dist/` (SHA-256 `84410b84f81076de82b8264d83166b73fbdd05abe1c3c47274db318f174bb16a`), on 2026-12-15, both with AppInspect 4.4.1. Neither reports failures, errors or future failures. 1.2.1 gives the same five warnings and the same skipped check as 1.2.0, so the license headers added none. AppInspect does not flag the developer.cisco.com link in them.
+The 1.0.0 failure is `check_scripted_inputs_python_required`: the scripted input did not set `python.required`. Build 13 added `hs_adm_pdf.js`, and no check flags it. Build 14 gives the same result. Build 20 of 1.2.0 (SHA-256 `96d5751802d93fa650b383012c4e12bf5164c7447eb50106f160bff1c4c2db28`) was checked on 2026-12-14, and build 21 of 1.2.1 (SHA-256 `84410b84f81076de82b8264d83166b73fbdd05abe1c3c47274db318f174bb16a`) on 2026-12-15, both with AppInspect 4.4.1. Neither reports failures, errors or future failures. 1.2.1 gives the same five warnings and the same skipped check as 1.2.0, so the license headers added none. AppInspect does not flag the developer.cisco.com link in them.
+
+Build 28 of 1.3.0, the release in `dist/` (SHA-256 `3b3dc8b14412f3294cadb748c13c10832176a9b6d8a6db9b34bc2e5438d8d816`), was checked on 2026-12-15 with AppInspect 4.4.1. The reports carry its new app description, so they are of this build. It gives the same results as 1.2.1: no failures, errors or future failures, the same five warnings and the same skipped check. No check flags the new `hs_adm_replay.js` or the bundled `js-yaml.js`.
 
 The warnings that remain need no change:
 
@@ -247,7 +303,7 @@ The warnings that remain need no change:
 | `check_for_python_script_existence` | A reminder about Python 2 and 3 compatibility. The script runs on Python 3 only |
 | `check_for_scripted_inputs` | The app has a scripted input. "No action required." |
 | `check_collections_conf` | The app has a collections.conf. "No action required." |
-| `check_hostnames_and_ips` (1.2.0 and 1.2.1) | "Check that no sensitive hostnames/IPs are stored in the app." It found `10.20.9.0` in `hs_adm_policy_core.js`, on line 245 in 1.2.1 (line 227 in 1.2.0, which had no license header): the example in the error message for a lone `!`, "such as !10.20.9.0/24". It is an example in a message, not an address the app connects to |
+| `check_hostnames_and_ips` (1.2.0, 1.2.1 and 1.3.0) | "Check that no sensitive hostnames/IPs are stored in the app." It found `10.20.9.0` in `hs_adm_policy_core.js`, on line 245 in 1.2.1 and 1.3.0 (line 227 in 1.2.0, which had no license header): the example in the error message for a lone `!`, "such as !10.20.9.0/24". It is an example in a message, not an address the app connects to |
 
 One check is skipped: `check_for_valid_package_id` needs an `app.manifest`, which the app does not have.
 
@@ -274,6 +330,24 @@ The map in the harness, headless Chromium, script time from page open (build 17)
 Painting is the slow part in a real browser: see the drawing times in the live table. Since build 18, hosts outside NOGs are grouped, so the 50,000-host case draws two boxes.
 
 ## Problems found and fixed
+
+Found on Splunk 10.6.2.5 while 1.3.0 was built:
+* `makeresults format=csv` takes at most 30,000 characters of inline data, too few for a compiled policy. The tables now go up as one string per search, split with `mvexpand`, 20,000 rows at a time.
+* SPL strings have no `\n` or `\t` escapes, so the rows are joined with real newline and tab characters.
+* Splunk 10 refuses a post-process search on the v1 results endpoint and on GET. The review list POSTs to `search/v2/jobs/<sid>/results`, and falls back to v1 only where v2 does not exist.
+* js-yaml asks for the Node modules `buffer` and `esprima`, which reached Splunk Web's module loader and logged two console errors. A one-line change to its wrapper stops that; `THIRD-PARTY-NOTICES.txt` records it.
+* The Replay tab could stay at "Loading the saved draft..." after the draft had loaded. The Policy tab now tells it when the draft loads, and the Replay tab also looks again every second while it waits.
+* A replay's time, in the browser's zone, stood next to a flow range in Splunk's zone without saying so. Both now carry their offset.
+* After Save as new version, the replay summary stayed with the old version, so the new one showed no replay (build 24). A replay of unsaved changes also overwrote the old version's own summary (build 25). Now a replay of unsaved changes stays on the page and is saved with the version its rules are saved as.
+* Counts said "host pairs" where they count host pairs and ports, unlike the Evidence column.
+* Right after a replay of unsaved changes, the Replay tab still said to replay again to see their effect.
+* For a role without write access, Splunk's whole ACL text was the message, and the import dialog's error showed behind the dialog.
+* A first measurement of lookup speed was wrong: Splunk's optimizer drops a lookup whose output no later command uses. The table above was measured with the outputs used.
+
+Found by the harness tests while 1.3.0 was built:
+* js-yaml 4.2.0, the first version tried, is affected by CVE-2026-59869 and is not ES5. The app bundles 3.15.1 instead.
+* js-yaml's default schema read `12:30` as the number 750. The app uses the failsafe schema, which keeps every value a string.
+* Every draft got an empty `file` field, so a saved draft no longer read back exactly as it was saved. Only imports have the field now.
 
 Found by the harness tests in build 21:
 * One check in `scope_e2e.js` failed once in six runs, with an error thrown inside the page. Its wait condition read the text of an element that had not rendered yet. Seven wait conditions in `scope_e2e.js` and `fallback_e2e.js` now treat a missing element as "not yet", and the suite passed in both runs since. The app itself was not involved.
@@ -353,6 +427,9 @@ The second review's probes still flag two behaviours, both deliberate:
 * **Firefox and Safari.** Only Chromium-based browsers.
 * **Other PDF readers.** The PDF report was read back with qpdf and poppler, and its pages were looked at as images. It was not opened in Adobe Acrobat or macOS Preview.
 * **Python 3.14** for the context refresh. Python 3.13 only.
+* **Replay on a real deployment.** The replay ran on one emulated container. Search times on an indexer tier, a search head cluster and Splunk Cloud, where `outputlookup` may be limited, were not measured.
+* **Replay against real DPU data.** The demo has no DPU policy logs, so the DPU today came from the demo's flow records and the synthetic data. Policies exported from a real Timescape were not imported; the import reads the request body for `POST /api/hs/v1/policies`.
+* **Large policies in a replay.** The largest compiled policy written on Splunk had 42,413 lookup rows. A policy near the 4,096-rule limit was not replayed.
 * **The harness and the build number.** The harness serves the build-numbered path from the same folder, so the browser tests check the module id, not the URL. The URL was checked on the live Splunk.
 
 ## Rerun
@@ -366,6 +443,7 @@ node test/e2e/policy_e2e.js
 node test/e2e/edge_e2e.js
 node test/e2e/fallback_e2e.js
 node test/e2e/scope_e2e.js
+node test/e2e/replay_e2e.js
 ```
 
 The browser tests write their screenshots, downloads and PDFs to `test/out/`.

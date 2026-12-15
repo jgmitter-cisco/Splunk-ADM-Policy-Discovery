@@ -471,7 +471,7 @@ async function main() {
     eq(await text(page, '.hsp-prompt [data-act="buildscope"]'), 'Open the saved policy for VRF prod, source 10.20.0.0/16, destination any, both directions', 'button');
     ok(/^Saved .* by alice\./.test(await text(page, '.hsp-prompt p.muted')), 'who saved it');
     await page.click('.hsp-prompt [data-act="buildscope"]');
-    await page.waitForFunction(function () { var s = document.querySelector('.hsp-state'); return s && /Saved draft\./.test(s.textContent); }, null, { timeout: 8000 });
+    await page.waitForFunction(function () { var s = document.querySelector('.hsp-state'); return s && /Saved draft, version 1\./.test(s.textContent); }, null, { timeout: 8000 });
     eq(await page.$eval('input[data-f="name"]', function (i) { return i.value; }), 'prod-10-20-0-0-16-allow', 'name');
     await page.selectOption('.hsadm-app', 'invoice');
     await page.waitForFunction(function () { var i = document.querySelector('input[data-f="name"]'); return i && i.value === 'invoice-allow'; }, null, { timeout: 8000 });

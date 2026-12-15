@@ -98,6 +98,7 @@ require([
     '  <span class="hsadm-tabs" role="tablist" aria-label="View">' +
     '    <button role="tab" data-view="map" class="hsadm-tab active" aria-selected="true">Map</button>' +
     '    <button role="tab" data-view="policy" class="hsadm-tab" aria-selected="false">Policy</button>' +
+    '    <button role="tab" data-view="replay" class="hsadm-tab" aria-selected="false">Replay</button>' +
     '  </span>' +
     '  <label class="hsadm-lbl">Application <select class="hsadm-app"></select></label>' +
     '  <button data-mode="group" class="hsadm-btn hsadm-maponly active">Group view</button>' +
@@ -123,7 +124,8 @@ require([
     '<div class="hsadm-busy" role="status" aria-live="polite" style="display:none"><span class="hsadm-spin" aria-hidden="true"></span>' +
     '<span class="hsadm-busytext"></span></div>' +
     '<div class="hsadm-main"><div class="hsadm-canvas"></div><div class="hsadm-side" id="hsadm-details"></div></div>' +
-    '<div class="hsadm-policy" style="display:none"></div>';
+    '<div class="hsadm-policy" style="display:none"></div>' +
+    '<div class="hsadm-replay" style="display:none"></div>';
 
   var canvas = root.querySelector('.hsadm-canvas');
   var side = root.querySelector('.hsadm-side');
@@ -168,9 +170,29 @@ require([
   var yamlAsked = false, pdfAsked = false;
   var policy = { update: function () {}, show: function () {}, hide: function () {}, downloadYaml: function () { yamlAsked = true; },
     downloadReport: function () { pdfAsked = true; status.textContent = 'Loading the report files...'; }, preparePrint: function () { return false; } };
+  var replayEl = root.querySelector('.hsadm-replay');
+  var replay = { update: function () {}, show: function () {}, hide: function () {} };
+  // The map's data or inputs changed: both tabs follow.
+  function tabsUpdate() { policy.update(); replay.update(); }
+  // The Replay tab uses the Policy tab's drafts, NOG lookup and rule editor, so it loads after it.
+  function loadReplay() {
+    require([BASE + 'hs_adm_replay'], function (replayTab) {
+      replay = replayTab.create({ mvc: mvc, app: 'hypershield_adm', container: replayEl, host: policy.replayHost, getContext: policyContext,
+        openPolicy: function () { setView('policy'); },
+        onSummary: function (key, rec) { if (policy.replaySaved) policy.replaySaved(key, rec); } });
+      if (state.view === 'replay') replay.show();
+    }, function (err) {
+      replayEl.innerHTML = '<div class="hsadm-empty">The Replay tab could not load: ' + esc(err && err.message) +
+        '. Check the browser console, and that hs_adm_replay.js and js-yaml.js are in the app\'s appserver/static folder.</div>';
+    });
+  }
   require([BASE + 'hs_adm_policy'], function (policyTab) {
     policy = policyTab.create({ mvc: mvc, app: 'hypershield_adm', container: policyEl, getContext: policyContext,
       mapReport: mapReport, notify: function (text) { status.textContent = text; },
+      openReplay: function () { setView('replay'); },
+      // The draft or the NOG lookup finished loading: the Replay tab offers the draft.
+      onState: function () { replay.update(); },
+      replayAgain: function () { setView('replay'); if (replay.replayDraft) replay.replayDraft(); },
       // The NOG lookup is read: proposed names avoid its names, as in the Policy tab, so grouped boxes are renamed.
       onNogs: function () {
         nogSeq++;
@@ -180,6 +202,7 @@ require([
     if (pdfAsked) policy.downloadReport();
     if (state.view === 'policy') policy.show();
     else policy.update();   // map data may have arrived first: start loading the NOG lookup and the draft
+    loadReplay();
   }, function (err) {
     policyEl.innerHTML = '<div class="hsadm-empty">The Policy tab could not load: ' + esc(err && err.message) +
       '. Check the browser console, and that hs_adm_policy.js and hs_adm_policy_core.js are in the app\'s appserver/static folder.</div>';
@@ -187,16 +210,18 @@ require([
 
   function setView(v) {
     state.view = v;
-    root.classList.toggle('hsadm-viewpolicy', v === 'policy');
+    root.classList.toggle('hsadm-viewpolicy', v !== 'map');
     policyEl.style.display = v === 'policy' ? '' : 'none';
+    replayEl.style.display = v === 'replay' ? '' : 'none';
     Array.prototype.forEach.call(root.querySelectorAll('.hsadm-tab'), function (t) {
       var on = t.getAttribute('data-view') === v;
       t.classList.toggle('active', on);
       t.setAttribute('aria-selected', on ? 'true' : 'false');
     });
     if (v === 'policy') policy.show(); else policy.hide();
+    if (v === 'replay') replay.show(); else replay.hide();
     try {
-      history.replaceState(history.state, '', location.pathname + location.search + (v === 'policy' ? '#policy' : ''));
+      history.replaceState(history.state, '', location.pathname + location.search + (v === 'map' ? '' : '#' + v));
     } catch (e) { /* the view still switches */ }
   }
   Array.prototype.forEach.call(root.querySelectorAll('.hsadm-tab'), function (t) {
@@ -244,7 +269,7 @@ require([
     });
   });
   appSel.addEventListener('change', function () {
-    state.app = appSel.value; state.selected = null; render(); policy.update();
+    state.app = appSel.value; state.selected = null; render(); tabsUpdate();
   });
   root.querySelector('.hsadm-denied').addEventListener('change', function (ev) {
     state.showDenied = ev.target.checked; state.selected = null; render();
@@ -310,7 +335,7 @@ require([
       rowsSeq++;
       busy(false);
       if (search && search.settings.get('search') !== IDLE_SPL) search.settings.set('search', IDLE_SPL);
-      render(); policy.update();   // the Application list keeps its choice for when the inputs are fixed
+      render(); tabsUpdate();   // the Application list keeps its choice for when the inputs are fixed
       return;
     }
     var was = state.block;
@@ -344,7 +369,7 @@ require([
       state.failed = false;
       state.error = '';
       showNotes();
-      policy.update();
+      tabsUpdate();
     });
     search.on('search:progress', function (p) {
       var c = (p && p.content) || {};
@@ -359,7 +384,7 @@ require([
       status.textContent = 'Search failed';
       state.loaded = true;
       state.failed = true;
-      policy.update();
+      tabsUpdate();
     });
     search.on('search:done', function (p) {
       busy(false);
@@ -368,7 +393,7 @@ require([
       state.range = { from: c.earliestTime || '', to: c.latestTime || '' };
       if (c.resultCount === 0) {
         state.rows = []; state.rowsVrf = rowsVrf(); state.rowsScope = state.searchScope; state.rowLimit = state.searchRowLimit; rowsSeq++;
-        state.loaded = true; state.failed = false; fillApps(); render(); policy.update();
+        state.loaded = true; state.failed = false; fillApps(); render(); tabsUpdate();
       }
     });
     var results = search.data('results', { count: 0, output_mode: 'json_rows' });
@@ -401,7 +426,7 @@ require([
       state.failed = false;
       fillApps();
       render();
-      policy.update();
+      tabsUpdate();
     });
     var t = tokenModel();
     if (t && t.on) t.on('change:vrf change:src_prefixes change:dst_prefixes change:prefix_dir change:row_limit', applyInputs);
@@ -463,7 +488,7 @@ require([
     root.classList.toggle('hsadm-printboth', both);
   });
   window.addEventListener('afterprint', function () { root.classList.remove('hsadm-printboth'); });
-  setView(/^#policy$/.test(location.hash) ? 'policy' : 'map');
+  setView(/^#(policy|replay)$/.test(location.hash) ? location.hash.slice(1) : 'map');
 
   // Example text in the prefix inputs. Simple XML has no placeholder setting, and the inputs can appear a moment
   // after this script runs.

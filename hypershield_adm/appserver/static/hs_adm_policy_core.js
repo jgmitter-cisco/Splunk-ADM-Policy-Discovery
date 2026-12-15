@@ -31,7 +31,7 @@
 }(this, function () {
   'use strict';
 
-  var VERSION = '1.2.0';
+  var VERSION = '1.3.0';
   var ROW_LIMIT = 5000;            // the map's default Row limit: its search ends with | head <row limit>
   var ROW_LIMITS = [5000, 10000, 25000, 50000]; // the Row limit choices; Splunk's REST API returns at most 50,000 rows
   var MAX_RULES_WARN = 1000;       // guide p.167: "Single policy exceeds 1K/4K limit"
@@ -573,6 +573,38 @@
   }
   function draftKey(app, vrf) { return 'p.' + keyPart(app || '') + '.' + keyPart(vrf || '*'); }
 
+  // Draft versions. The latest version keeps the draft's own key, as in 1.2, so the map and older pages read it as
+  // before. Each older version is a read-only copy under <draft key>~<version>. A key part never holds "~"
+  // (keyPart writes it as _007e), so a version key never equals a draft key. A record saved before 1.3 has no
+  // version and counts as version 1.
+  function versionKey(key, n) { return key + '~' + n; }
+  function draftVersion(rec) {
+    var n = rec ? Math.floor(+rec.version) : 0;
+    return n >= 1 ? n : 1;
+  }
+  // The highest version number the draft has used. The latest record keeps it as max_version, so a number freed
+  // by deleting the latest version is not given to other content: the next version gets topVersion + 1.
+  function topVersion(rec) {
+    var m = rec ? Math.floor(+rec.max_version) : 0;
+    return Math.max(draftVersion(rec), m >= 1 ? m : 0);
+  }
+  // Key of an imported policy: "i." and a time-based id, so an import never replaces another draft.
+  function importKey(nowMs, rnd) {
+    return 'i.' + Math.floor(nowMs).toString(36) + '.' + keyPart(String(rnd == null ? '' : rnd).replace(/[^a-z0-9]/gi, '').slice(0, 8) || '0');
+  }
+  // name, or name-2, name-3 ... : the first one that taken (a list of names) does not hold. The name is kept as it
+  // is when it is free (the checks report a name Hypershield would refuse); a suffix keeps it within 63 characters.
+  function uniqueName(name, taken) {
+    var used = dict();
+    (taken || []).forEach(function (n) { used[n] = 1; });
+    var base = String(name == null ? '' : name).trim() || 'imported-policy';
+    if (!used[base]) return base;
+    for (var i = 2; ; i++) {
+      var tail = '-' + i, cand = base.slice(0, Math.max(1, 63 - tail.length)).replace(/[-.]+$/, '') + tail;
+      if (!used[cand]) return cand;
+    }
+  }
+
   var CATEGORIES = {
     client: { suffix: 'clients', tier: 'users', order: 0, verb: 'call' },
     member: { suffix: 'hosts', tier: 'app', order: 1, verb: 'are part of' },
@@ -954,7 +986,7 @@
   }
 
   function proposedMembers(g) {
-    return (g.hosts || []).map(function (h) { return { vrf: g.vrf || '*', cidr: parseCidr(h.ip) }; })
+    return (g.hosts || []).map(function (h) { return { vrf: h.vrf || g.vrf || '*', cidr: parseCidr(h.ip) }; })
       .filter(function (m) { return m.cidr; });
   }
 
@@ -1288,8 +1320,8 @@
   }
 
   function sameHosts(a, b) {
-    var ha = (a.hosts || []).map(function (h) { return h.ip; }).sort().join(',');
-    var hb = (b.hosts || []).map(function (h) { return h.ip; }).sort().join(',');
+    var ha = (a.hosts || []).map(function (h) { return h.ip + '@' + (h.vrf || ''); }).sort().join(',');
+    var hb = (b.hosts || []).map(function (h) { return h.ip + '@' + (h.vrf || ''); }).sort().join(',');
     return (a.vrf || '') === (b.vrf || '') && ha === hb;
   }
 
@@ -1406,8 +1438,12 @@
       var body = { namespace: policy.namespace, name: g.name };
       var labels = labelsObject(policy.labels);
       if (Object.keys(labels).length) body.labels = labels;
-      body.spec = { description: g.description, cidrs: g.hosts.map(function (h) { return hostCidr(h.ip); }).filter(Boolean) };
-      if (g.vrf) body.spec.virtualNetwork = { vrfs: [g.vrf] };
+      body.spec = { description: g.description, cidrs: uniqueStrings(g.hosts.map(function (h) { return hostCidr(h.ip); }).filter(Boolean)) };
+      // An imported group can span several VRFs: then each host carries its own.
+      var vrfs = [];
+      g.hosts.forEach(function (h) { if (h.vrf && vrfs.indexOf(h.vrf) < 0) vrfs.push(h.vrf); });
+      if (!vrfs.length && g.vrf) vrfs = [g.vrf];
+      if (vrfs.length) body.spec.virtualNetwork = { vrfs: vrfs };
       return body;
     });
   }
@@ -1548,6 +1584,419 @@
     }).map(function (g) { return g.name + ',' + policy.app + ',' + (g.tier || 'app'); });
   }
 
+  // ---------- replay ----------
+
+  // A flow in a replay: the key of its port (TCP/443, UDP/53, ICMP), or null for a protocol that protoPorts cannot
+  // name (only all-traffic rules match it). ICMPv6 counts as ICMP, as in the policy file.
+  function flowPortKey(proto, port) {
+    var p = normProto(proto);
+    if (!p.protocol) return null;
+    if (p.protocol === 'ICMP') return 'ICMP';
+    var n = +port;
+    return n >= 1 && n <= 65535 && n % 1 === 0 ? p.protocol + '/' + n : null;
+  }
+
+  // The key a Keep denied choice is saved under: VRF, client, server and the port key, or P/<protocol> for a protocol
+  // without ports. The replay search builds the same key (hs_fk).
+  function replayFlowKey(row) {
+    var pk = flowPortKey(row.proto, row.server_port);
+    return [row.vrf_name, row.client, row.server, pk || 'P/' + String(row.proto == null ? '' : row.proto).toUpperCase()].join('|');
+  }
+
+  // What the policy decides for one flow { vrf_name, client, server, server_port, proto }, as Hypershield would:
+  // the first enabled rule whose ports take the flow and whose sources and destinations hold the client and the
+  // server (a member in the flow's VRF or in any VRF) decides; with no such rule, the default denies.
+  // NOGs of the draft (proposed or imported) stand in for lookup NOGs of the same name; an unknown NOG holds nothing.
+  // Returns { n (rule number from 1, or 0), id, action }.
+  function replayDecider(policy, idx) {
+    var resolve = makeResolver(policy.nogs, idx || dict(), 'p');
+    var rules = [];
+    policy.rules.forEach(function (r) { if (r.enabled) rules.push({ r: r, n: rules.length + 1, src: r.sources.map(resolve), dst: r.destinations.map(resolve), ports: portSet(r) }); });
+    function holds(set, ip, vrf) {
+      return !!ip && set.some(function (g) {
+        return !!g.members && g.members.some(function (m) { return (m.vrf === '*' || m.vrf === vrf) && cidrContains(m.cidr, ip); });
+      });
+    }
+    return function (row) {
+      var c = parseCidr(row.client), sv = parseCidr(row.server), vrf = String(row.vrf_name == null ? '' : row.vrf_name);
+      var pk = flowPortKey(row.proto, row.server_port);
+      for (var i = 0; i < rules.length; i++) {
+        var a = rules[i];
+        if (!a.ports.all && !(pk && a.ports.keys[pk])) continue;
+        if (holds(a.src, c, vrf) && holds(a.dst, sv, vrf)) return { n: a.n, id: a.r.id, action: a.r.action };
+      }
+      return { n: 0, id: null, action: 'deny' };
+    };
+  }
+
+  var TOKEN_WIDTH = 5;   // rules are numbered 00001 to 99999 in the replay; a policy holds at most 4,096
+  function ruleToken(n) { var s = String(n); while (s.length < TOKEN_WIDTH) s = '0' + s; return s; }
+  function ipv4Mask(len) {
+    var b = [];
+    for (var i = 0; i < 4; i++) { var bits = Math.max(0, Math.min(8, len - 8 * i)); b.push(bits ? (0xff << (8 - bits)) & 0xff : 0); }
+    return b.join('.');
+  }
+
+  // The policy as tables for the replay search in Splunk (replaySpl). Each enabled rule gets a token, its number
+  // padded to five digits, so tokens sort in rule order.
+  //   members: rows { k, s, d }. k is "<vrf>|<address>" for an IPv4 or IPv6 host and "<vrf>|<network>/<length>" for
+  //            an IPv4 prefix, with vrf "*" for a member in any VRF; s and d list the tokens of the rules that hold k
+  //            as a source and as a destination.
+  //   lens:    the IPv4 prefix lengths in members, longest first, with their masks for ipmask().
+  //   v6:      IPv6 prefixes, matched with cidrmatch(): { vrf, cidr, s, d }.
+  //   ports:   rows { pk, r }: the tokens of the rules that take that port key, all-traffic rules included.
+  //   allTraffic, deny: tokens of all-traffic rules and of deny rules.
+  //   rules:   { token, n, id, action } in order. unknown: NOG names that hold no address.
+  function compileReplay(policy, idx) {
+    var resolve = makeResolver(policy.nogs, idx || dict(), 'p');
+    var keys = dict(), lens = dict(), v6 = dict(), ports = dict(), allT = [], deny = [], rules = [], unknown = dict();
+    function add(map, k, side, tok, extra) {
+      var e = map[k] || (map[k] = extra || { s: [], d: [] });
+      if (e[side][e[side].length - 1] !== tok) e[side].push(tok);
+    }
+    policy.rules.forEach(function (r) {
+      if (!r.enabled) return;
+      var n = rules.length + 1, tok = ruleToken(n);
+      rules.push({ token: tok, n: n, id: r.id, action: r.action });
+      if (r.action === 'deny') deny.push(tok);
+      if (r.allTraffic) allT.push(tok);
+      else uniqPorts(r.ports).forEach(function (e) { var pk = portKey(e); (ports[pk] = ports[pk] || []).push(tok); });
+      [['s', r.sources], ['d', r.destinations]].forEach(function (side) {
+        side[1].forEach(function (name) {
+          var g = resolve(name);
+          if (!g.members || !g.members.length) { unknown[name] = 1; return; }
+          g.members.forEach(function (m) {
+            var c = m.cidr, vrf = m.vrf || '*', max = c.family === 4 ? 32 : 128;
+            if (c.prefix === max) add(keys, vrf + '|' + formatIp(c.family, c.bytes), side[0], tok);
+            else if (c.family === 4) { lens[c.prefix] = 1; add(keys, vrf + '|' + c.text, side[0], tok); }
+            else add(v6, vrf + '|' + c.text, side[0], tok, { vrf: vrf, cidr: c.text, s: [], d: [] });
+          });
+        });
+      });
+    });
+    var all = allT.join(',');
+    return {
+      rules: rules,
+      members: Object.keys(keys).sort().map(function (k) { return { k: k, s: keys[k].s.join(','), d: keys[k].d.join(',') }; }),
+      lens: Object.keys(lens).map(Number).sort(function (a, b) { return b - a; }).map(function (l) { return { len: l, mask: ipv4Mask(l) }; }),
+      v6: Object.keys(v6).sort().map(function (k) { var e = v6[k]; return { vrf: e.vrf, cidr: e.cidr, s: e.s.join(','), d: e.d.join(',') }; }),
+      ports: Object.keys(ports).sort().map(function (pk) {
+        var list = ports[pk].concat(allT).sort();
+        return { pk: pk, r: list.filter(function (t, i) { return t !== list[i - 1]; }).join(',') };
+      }),
+      allTraffic: all,
+      deny: deny.join(','),
+      unknown: Object.keys(unknown).sort()
+    };
+  }
+
+  // The decision the compiled tables give for one flow: the same steps as the replay search, in JavaScript.
+  // Tests compare it with replayDecider, and the search with it.
+  function replayDecideCompiled(comp, row) {
+    var vrf = String(row.vrf_name == null ? '' : row.vrf_name), table = dict();
+    comp.members.forEach(function (m) { table[m.k] = m; });
+    function lists(ip, side) {
+      var out = [], p = parseIp(ip);
+      if (!p) return out;
+      var text = formatIp(p.family, p.bytes);
+      [vrf, '*'].forEach(function (v) {
+        var e = table[v + '|' + text];
+        if (e && e[side]) out = out.concat(e[side].split(','));
+        if (p.family === 4) comp.lens.forEach(function (l) {
+          var c = parseCidr(text + '/' + l.len), f = c && table[v + '|' + c.text];
+          if (f && f[side]) out = out.concat(f[side].split(','));
+        });
+      });
+      if (p.family === 6) comp.v6.forEach(function (e) {
+        if (e[side] && (e.vrf === '*' || e.vrf === vrf) && cidrContains(parseCidr(e.cidr), parseCidr(text))) out = out.concat(e[side].split(','));
+      });
+      return out;
+    }
+    var src = lists(row.client, 's'), dst = ',' + lists(row.server, 'd').join(',') + ',';
+    var pk = flowPortKey(row.proto, row.server_port), pr = null;
+    comp.ports.forEach(function (x) { if (x.pk === pk) pr = x.r; });
+    var pj = ',' + (pr == null ? comp.allTraffic : pr) + ',';
+    var cand = src.filter(function (t) { return t.length === TOKEN_WIDTH && dst.indexOf(',' + t + ',') >= 0 && pj.indexOf(',' + t + ',') >= 0; }).sort();
+    if (!cand.length) return { n: 0, action: 'deny' };
+    var tok = cand[0];
+    return { n: +tok, action: (',' + comp.deny + ',').indexOf(',' + tok + ',') >= 0 ? 'deny' : 'allow' };
+  }
+
+  function splStr(v) { return '"' + String(v == null ? '' : v).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"'; }
+
+  // The replay steps after o.base, the map's search of host pairs (one row per VRF, client, server, port and
+  // protocol, with deny = 1 when the flow was denied). o.app limits the rows to flows to or from that application,
+  // as the map names it. o.members and o.ports are the lookup files holding comp.members and comp.ports.
+  // Adds hs_rule (the deciding rule's token, or none), hs_decision (allow or deny), hs_today (allowed or denied:
+  // what the telemetry recorded) and category: same_allowed, would_deny, would_allow or same_denied.
+  function replaySpl(comp, o) {
+    var app = function (side) {
+      var RE = ROLE_RE.source;
+      return 'if(' + side + '_kind=="ip", null(), coalesce(' + side + '_map_app, if(match(' + side + '_app, "' + RE + '"), replace(' + side + '_app, "' + RE + '", "\\1"), ' + side + '_app)))';
+    };
+    var spl = o.base;
+    if (o.app) spl += ' | eval hs_ca=' + app('client') + ', hs_sa=' + app('server') + ' | where hs_ca==' + splStr(o.app) + ' OR hs_sa==' + splStr(o.app);
+    var e = ['hs_pr=upper(proto)', 'hs_pn=tonumber(server_port)',
+      'hs_pk=case((hs_pr=="TCP" OR hs_pr=="6") AND hs_pn>=1 AND hs_pn<=65535 AND hs_pn==floor(hs_pn), "TCP/".hs_pn, ' +
+        '(hs_pr=="UDP" OR hs_pr=="17") AND hs_pn>=1 AND hs_pn<=65535 AND hs_pn==floor(hs_pn), "UDP/".hs_pn, ' +
+        'hs_pr=="ICMP" OR hs_pr=="1" OR hs_pr=="ICMPV6" OR hs_pr=="58" OR hs_pr=="IPV6-ICMP" OR hs_pr=="ICMP6", "ICMP", true(), "*")'];
+    var drop = ['hs_pr', 'hs_pn', 'hs_pk', 'hs_ck', 'hs_sk', 'hs_s', 'hs_d', 'hs_pl', 'hs_sl', 'hs_dj', 'hs_pj', 'hs_cand'];
+    ['client', 'server'].forEach(function (side, i) {
+      var keys = ['vrf_name."|".' + side, '"*|".' + side];
+      comp.lens.forEach(function (l, j) {
+        var f = 'hs_n' + i + '_' + j;
+        drop.push(f);
+        e.push(f + '=ipmask("' + l.mask + '", ' + side + ')."/' + l.len + '"');
+        keys.push('vrf_name."|".' + f, '"*|".' + f);
+      });
+      e.push((i ? 'hs_sk' : 'hs_ck') + '=mvappend(' + keys.join(', ') + ')');
+    });
+    e.push('hs_fk=vrf_name."|".client."|".server."|".if(hs_pk=="*", "P/".hs_pr, hs_pk)');
+    spl += ' | eval ' + e.join(', ') +
+      ' | lookup ' + o.members + ' k AS hs_ck OUTPUT s AS hs_s | lookup ' + o.members + ' k AS hs_sk OUTPUT d AS hs_d' +
+      ' | lookup ' + o.ports + ' pk AS hs_pk OUTPUT r AS hs_pl' +
+      (o.kept ? ' | lookup ' + o.kept + ' fk AS hs_fk OUTPUT kept AS hs_kept' : '');
+    var f = [];
+    // IPv6 prefixes: one cidrmatch each, on IPv6 addresses only.
+    ['s', 'd'].forEach(function (side) {
+      var list = comp.v6.filter(function (x) { return x[side]; });
+      if (!list.length) return;
+      var ip = side === 's' ? 'client' : 'server';
+      f.push('hs_' + side + '=mvappend(hs_' + side + ', if(like(' + ip + ', "%:%"), mvappend(' + list.map(function (x) {
+        return 'if(cidrmatch("' + x.cidr + '", ' + ip + ')' + (x.vrf === '*' ? '' : ' AND vrf_name==' + splStr(x.vrf)) + ', "' + x[side] + '", null())';
+      }).join(', ') + '), null()))');
+    });
+    // Rule tokens: the client's sources, kept when the server's destinations and the port hold them too. Membership is
+    // tested with split on ",<token>," (no regular expression), and the lowest token is the first rule in order.
+    f.push('hs_sl=split(mvjoin(hs_s, ","), ",")', 'hs_dj=",".mvjoin(hs_d, ",").","', 'hs_pj=",".coalesce(hs_pl, "' + comp.allTraffic + '").","',
+      'hs_cand=mvmap(hs_sl, if(len(hs_sl)==' + TOKEN_WIDTH + ' AND mvcount(split(hs_dj, ",".hs_sl.",")) > 1 AND mvcount(split(hs_pj, ",".hs_sl.",")) > 1, hs_sl, null()))',
+      'hs_rule=mvindex(mvsort(hs_cand), 0)',
+      'hs_decision=if(isnull(hs_rule), "deny", if(mvcount(split(",' + comp.deny + ',", ",".hs_rule.",")) > 1, "deny", "allow"))',
+      'hs_today=if(deny==1, "denied", "allowed")',
+      'category=case(hs_today=="allowed" AND hs_decision=="allow", "same_allowed", hs_today=="allowed", "would_deny", hs_decision=="allow", "would_allow", true(), "same_denied")');
+    return spl + ' | eval ' + f.join(', ') + ' | fields - ' + drop.join(' ');
+  }
+
+  // A fingerprint of what a replay decides with: the enabled rules in order and the policy's own NOGs. The Policy tab
+  // compares it with the last replay's to say that the draft changed since.
+  function replayHash(p) {
+    return hash64(JSON.stringify({ r: p.rules.filter(function (r) { return r.enabled; }).map(function (r) {
+      return [r.id, r.action, r.sources, r.destinations, !!r.allTraffic, r.allTraffic ? [] : uniqPorts(r.ports).map(portKey)];
+    }), n: (p.nogs || []).map(function (g) { return [g.name, g.vrf || '', (g.hosts || []).map(function (h) { return h.ip + '@' + (h.vrf || ''); })]; }) }));
+  }
+
+  // After replaySpl: the rows the Replay tab reads. "sum" rows count host pairs, flows and bytes per category and
+  // deciding rule (token 00000 for the default deny). The other rows are the flows whose outcome would change, most
+  // flows first. One appendpipe over trimmed rows: on 1M host pairs this stage took about a tenth of the time that
+  // two appendpipes over the full rows did.
+  var DEFAULT_TOKEN = '00000';
+  var REPLAY_FIELDS = ['vrf_name', 'client', 'client_app', 'client_name', 'client_kind', 'server', 'server_app', 'server_name', 'server_kind',
+    'server_port', 'proto', 'flows', 'bytes', 'first_seen', 'last_seen', 'seen', 'policy', 'hs_fk', 'hs_kept', 'hs_rk', 'hs_decision', 'category'];
+  function replayOutputSpl() {
+    return ' | eval hs_rk=coalesce(hs_rule, "' + DEFAULT_TOKEN + '"), hs_kept=if(hs_kept=="1", 1, null()) | fields ' + REPLAY_FIELDS.join(' ') +
+      ' | eval hs_row="flow" | appendpipe [ stats count AS pairs sum(flows) AS flows sum(bytes) AS bytes sum(hs_kept) AS kept BY category hs_rk | eval hs_row="sum" ]' +
+      ' | where hs_row="sum" OR category="would_deny" OR category="would_allow" | eval hs_ord=if(hs_row=="sum", 0, 1) | sort 0 hs_ord -flows';
+  }
+
+  // Searches that write rows into a lookup file private to the user who runs them. The rows travel inside one SPL
+  // string, a line per row and a tab between fields, which mvexpand splits again: makeresults takes at most 30,000
+  // characters of inline data, while a string has no such limit (1.5 MB, 42,413 rows, wrote in 2 s on the test
+  // container). Each search carries at most size rows; the first replaces the file and the others append to it.
+  // A value with a tab or a line break cannot travel this way: replayUploads returns { error } then.
+  var UPLOAD_ROWS = 20000;
+  function replayUploads(rows, fields, name, size) {
+    size = size || UPLOAD_ROWS;
+    var bad = null;
+    var lines = rows.map(function (r) {
+      return fields.map(function (f) {
+        var v = r[f] == null ? '' : String(r[f]);
+        if (/[\t\r\n]/.test(v)) bad = v;
+        return v;
+      }).join('\t');
+    });
+    if (bad != null) return { error: 'The value ' + JSON.stringify(bad) + ' has a tab or a line break, which the replay cannot send to Splunk.' };
+    var out = [];
+    for (var i = 0; i < lines.length || i === 0; i += size) {
+      // SPL strings do not read \n or \t as escapes, so the separators are the characters themselves.
+      out.push('| makeresults | eval hs_r=split(' + splStr(lines.slice(i, i + size).join('\n')) + ', "\n") | mvexpand hs_r' +
+        ' | eval hs_f=split(hs_r, "\t"), ' + fields.map(function (f, j) { return f + '=mvindex(hs_f, ' + j + '), ' + f + '=if(len(' + f + ')>0, ' + f + ', null())'; }).join(', ') +
+        ' | where isnotnull(hs_r) AND hs_r!="" | fields ' + fields.join(' ') + ' | outputlookup create_context=user' + (i ? ' append=true' : '') + ' ' + name);
+    }
+    return { searches: out };
+  }
+
+  // ---------- imported policy files ----------
+
+  // The documents in a policy or NOG file: JSON, or YAML when yaml (js-yaml) is given. YAML is read with the
+  // failsafe schema, so every value is a string: dates, times such as 12:30 (js-yaml 3 reads that as 750 in its
+  // other schemas) and yes/no stay as written. Ports given as numbers arrive as strings of digits, which the
+  // readers below accept. A list, a YAML stream or an "items" list gives several documents.
+  // Returns { docs } or { error }.
+  function readDocs(text, yaml) {
+    var s = String(text == null ? '' : text).replace(/^﻿/, '');
+    if (!s.trim()) return { error: 'The file is empty.' };
+    var docs = null, t = s.trim(), jsonErr = '';
+    if (t.charAt(0) === '{' || t.charAt(0) === '[') {
+      try { docs = [JSON.parse(t)]; } catch (e) { jsonErr = e.message; }
+    }
+    if (!docs) {
+      if (!yaml) return { error: 'The file is not valid JSON' + (jsonErr ? ' (' + jsonErr + ')' : '') + '.' };
+      try {
+        docs = [];
+        // js-yaml 3 (bundled as js-yaml.js) loads safely with safeLoadAll; js-yaml 4 removed it and loadAll is safe.
+        var all = yaml.DEFAULT_FULL_SCHEMA ? yaml.safeLoadAll : yaml.loadAll;
+        all.call(yaml, s, function (d) { if (d != null) docs.push(d); }, { schema: yaml.FAILSAFE_SCHEMA });
+      } catch (e) {
+        return { error: 'The file is not valid YAML or JSON (' + (e.reason || e.message) + (e.mark ? ', line ' + (e.mark.line + 1) : '') + ').' };
+      }
+    }
+    var out = [];
+    docs.forEach(function (d) {
+      if (Array.isArray(d)) out = out.concat(d);
+      else if (isObj(d) && Array.isArray(d.items) && !d.spec) out = out.concat(d.items);
+      else out.push(d);
+    });
+    return { docs: out };
+  }
+
+  // name, namespace and labels, at the top of a request body or under metadata.
+  function metaOf(d) {
+    var m = isObj(d.metadata) ? d.metadata : {};
+    return { name: str(d.name != null ? d.name : m.name).trim(), namespace: str(d.namespace != null ? d.namespace : m.namespace).trim(),
+      labels: isObj(d.labels) ? d.labels : isObj(m.labels) ? m.labels : null };
+  }
+
+  var RULE_KEYS = { description: 1, action: 1, source: 1, destination: 1 };
+  var REF_KEYS = { networkRefs: 1, protoPorts: 1 };
+
+  function refNames(side, where, errs) {
+    var list = isObj(side) ? side.networkRefs : null, out = [];
+    if (!Array.isArray(list) || !list.length) { errs.push(where + ' has no networkRefs.'); return out; }
+    list.forEach(function (x, i) {
+      var n = typeof x === 'string' ? x : isObj(x) && typeof x.name === 'string' ? x.name : '';
+      if (!n.trim()) errs.push(where + ', networkRefs item ' + (i + 1) + ' has no name.');
+      else if (out.indexOf(n.trim()) < 0) out.push(n.trim());
+    });
+    return out;
+  }
+
+  // protoPorts entries: TCP or UDP with a port from 1 to 65535, or ICMP without one (guide p.192).
+  function protoPortsOf(list, where, errs) {
+    var out = [];
+    if (!Array.isArray(list) || !list.length) { errs.push(where + ' has an empty protoPorts list. Leave protoPorts out for all traffic.'); return out; }
+    list.forEach(function (e, i) {
+      var at = where + ', protoPorts item ' + (i + 1);
+      if (!isObj(e)) { errs.push(at + ' is not a protocol and port.'); return; }
+      var extra = Object.keys(e).filter(function (k) { return k !== 'protocol' && k !== 'port'; });
+      if (extra.length) { errs.push(at + ' has ' + extra.join(', ') + ', which the replay does not support.'); return; }
+      var pr = normProto(e.protocol);
+      if (!pr.protocol || pr.icmpv6) { errs.push(at + ': protocol ' + JSON.stringify(e.protocol) + ' is not TCP, UDP or ICMP.'); return; }
+      if (pr.protocol === 'ICMP') {
+        if (e.port != null) errs.push(at + ': ICMP takes no port.');
+        else out.push({ protocol: 'ICMP' });
+        return;
+      }
+      var port = typeof e.port === 'string' && /^\d{1,5}$/.test(e.port.trim()) ? +e.port.trim() : e.port;
+      if (typeof port !== 'number' || port % 1 !== 0 || port < 1 || port > 65535) {
+        errs.push(at + ': port ' + JSON.stringify(e.port == null ? null : e.port) + ' is not a whole number from 1 to 65535.');
+        return;
+      }
+      out.push({ protocol: pr.protocol, port: port });
+    });
+    return uniqPorts(out);
+  }
+
+  // Reads a policy file (text) into { body, rules, name, namespace, labels, errors, notes }. errors stop the import;
+  // notes are shown with it. yaml: js-yaml, to read YAML.
+  function readPolicyFile(text, yaml) {
+    var r = readDocs(text, yaml);
+    if (r.error) return { errors: [r.error], notes: [] };
+    var pols = r.docs.filter(function (d) { return isObj(d) && isObj(d.spec) && Array.isArray(d.spec.rules); });
+    if (!pols.length) {
+      var nogLike = r.docs.some(function (d) { return isObj(d) && isObj(d.spec) && Array.isArray(d.spec.cidrs); });
+      return { errors: [nogLike ? 'This is a NOG file. Choose it as the NOG file, and a policy file as the policy.' :
+        'No policy found. The file needs spec.rules, as in a policy that the Policy tab downloads or a request body for POST /api/hs/v1/policies.'], notes: [] };
+    }
+    if (pols.length > 1) {
+      return { errors: ['The file holds ' + pols.length + ' policies (' + shortList(pols.map(function (d) { return metaOf(d).name || 'no name'; }), 4) +
+        '). Import one policy at a time.'], notes: [] };
+    }
+    var d = pols[0], meta = metaOf(d), errs = [], notes = [];
+    var labels = [];
+    if (meta.labels) Object.keys(meta.labels).forEach(function (k) { labels.push([k, str(meta.labels[k])]); });
+    var rules = d.spec.rules.map(function (x, i) {
+      var where = 'Rule ' + (i + 1);
+      if (!isObj(x)) { errs.push(where + ' is not a rule.'); return null; }
+      var extra = Object.keys(x).filter(function (k) { return !RULE_KEYS[k]; });
+      if (extra.length) notes.push(where + ': ' + extra.join(', ') + (extra.length === 1 ? ' is' : ' are') + ' not used by the replay.');
+      var act = String(x.action == null ? '' : x.action).trim().toLowerCase();
+      if (act !== 'allow' && act !== 'deny') errs.push(where + ': action ' + JSON.stringify(x.action == null ? null : x.action) + ' is not allow or deny.');
+      var src = refNames(x.source, where + ' source', errs), dst = refNames(x.destination, where + ' destination', errs);
+      [['source', x.source], ['destination', x.destination]].forEach(function (sd) {
+        if (!isObj(sd[1])) return;
+        var bad = Object.keys(sd[1]).filter(function (k) { return !REF_KEYS[k] || (sd[0] === 'source' && k === 'protoPorts'); });
+        if (bad.length) errs.push(where + ' ' + sd[0] + ': ' + bad.join(', ') + (bad.length === 1 ? ' is' : ' are') + ' not supported by the replay.');
+      });
+      var dest = isObj(x.destination) ? x.destination : {};
+      var all = !('protoPorts' in dest);
+      var ports = all ? [] : protoPortsOf(dest.protoPorts, where, errs);
+      return { id: 'r' + (i + 1), enabled: true, action: act === 'deny' ? 'deny' : 'allow', sources: src, destinations: dst, ports: ports,
+        allTraffic: all, description: str(x.description), autoDescription: false, origin: 'import', evidence: null };
+    }).filter(Boolean);
+    if (!rules.length && !errs.length) errs.push('The policy has no rules.');
+    return { name: meta.name, namespace: meta.namespace, labels: labels, rules: rules, errors: errs, notes: notes };
+  }
+
+  // Reads a NOG file: request bodies for POST /api/hs/v1/network-object-groups, as the Policy tab downloads them.
+  // Returns { nogs, errors, notes }. A group's VRF is spec.virtualNetwork.vrfs; with several, each host keeps its VRF.
+  function readNogFile(text, yaml) {
+    var r = readDocs(text, yaml);
+    if (r.error) return { nogs: [], errors: [r.error], notes: [] };
+    var errs = [], notes = [], seen = dict(), nogs = [];
+    var docs = r.docs.filter(function (d) { return isObj(d) && isObj(d.spec) && Array.isArray(d.spec.cidrs); });
+    if (!docs.length) {
+      var pol = r.docs.some(function (d) { return isObj(d) && isObj(d.spec) && Array.isArray(d.spec.rules); });
+      return { nogs: [], errors: [pol ? 'This is a policy file. Choose it as the policy, and a NOG file as the NOG file.' :
+        'No network object groups found. Each needs a name and spec.cidrs, as in the NOG file that the Policy tab downloads.'], notes: [] };
+    }
+    docs.forEach(function (d, i) {
+      var meta = metaOf(d), name = meta.name, where = 'NOG ' + (name || i + 1);
+      if (!name) { errs.push('NOG ' + (i + 1) + ' has no name.'); return; }
+      if (seen[name]) { errs.push(where + ' is in the file twice.'); return; }
+      seen[name] = 1;
+      var vn = isObj(d.spec.virtualNetwork) ? d.spec.virtualNetwork : {};
+      var vrfs = strList(vn.vrfs).map(function (v) { return v.trim(); }).filter(Boolean);
+      var hosts = [], fam = 0;
+      d.spec.cidrs.forEach(function (c) {
+        var p = typeof c === 'string' ? parseCidr(c) : null;
+        if (!p) { errs.push(where + ': ' + JSON.stringify(c) + ' is not an address or prefix.'); return; }
+        fam = fam || p.family;
+        var ip = p.prefix === (p.family === 4 ? 32 : 128) ? p.text.replace(/\/\d+$/, '') : p.text;
+        if (vrfs.length > 1) vrfs.forEach(function (v) { hosts.push({ ip: ip, name: '', vrf: v }); });
+        else hosts.push({ ip: ip, name: '' });
+      });
+      if (!d.spec.cidrs.length) notes.push(where + ' has no addresses, so it matches no flows.');
+      nogs.push({ id: 'n' + (nogs.length + 1), name: name, vrf: vrfs.length === 1 ? vrfs[0] : '', family: fam === 6 ? 6 : 4, category: 'hosts',
+        tier: 'app', kind: 'one', hosts: hosts, description: str(d.spec.description) });
+    });
+    return { nogs: nogs, errors: errs, notes: notes };
+  }
+
+  // A draft from an imported policy (read by readPolicyFile) and its NOGs (readNogFile, or none). The NOGs of the
+  // file count as proposed NOGs: in the replay they stand in for NOGs of the same name in the lookup.
+  function importPolicy(pol, nogs, o) {
+    o = o || {};
+    var p = newPolicy({ kind: 'app', app: '', vrf: '*', now: o.now });
+    p.kind = 'import';
+    p.name = pol.name || 'imported-policy';
+    p.namespace = pol.namespace || 'hypershield';
+    p.labels = (pol.labels || []).map(function (l) { return [l[0], l[1]]; });
+    p.rules = JSON.parse(JSON.stringify(pol.rules || []));
+    p.nogs = JSON.parse(JSON.stringify(nogs || []));
+    p.source.file = str(o.file);
+    return p;
+  }
+
   // ---------- drafts ----------
 
   function toDraftDoc(policy) { return JSON.parse(JSON.stringify(policy)); }
@@ -1567,15 +2016,19 @@
     }) : [];
   }
 
+  // Where a rule came from: built from the map, written by hand, read from an imported file, or added from a replay.
+  var ORIGINS = { observed: 1, manual: 1, 'import': 1, replay: 1 };
+
   // Reads a saved draft. Every field is checked and given its expected type, so a damaged record cannot break the tab.
   function fromDraftDoc(doc) {
     var p = typeof doc === 'string' ? JSON.parse(doc) : JSON.parse(JSON.stringify(doc));
     if (!isObj(p) || p.version !== 1 || !Array.isArray(p.rules)) throw new Error('The saved draft has an unknown format.');
+    var kind = p.kind === 'scope' || p.kind === 'import' ? p.kind : 'app';
     var out = {
       version: 1,
-      kind: p.kind === 'scope' ? 'scope' : 'app',
-      app: p.kind === 'scope' ? '' : str(p.app),
-      base: p.kind === 'scope' ? toK8sName(str(p.base), 'adm-scope') : '',
+      kind: kind,
+      app: kind === 'app' ? str(p.app) : '',
+      base: kind === 'scope' ? toK8sName(str(p.base), 'adm-scope') : '',
       vrf: str(p.vrf) || '*',
       name: str(p.name),
       namespace: str(p.namespace),
@@ -1589,6 +2042,7 @@
     };
     var src = isObj(p.source) ? p.source : {};
     ['earliest', 'latest', 'from', 'to', 'builtAt'].forEach(function (k) { out.source[k] = str(src[k]); });
+    if (kind === 'import') out.source.file = str(src.file);   // the imported file's name
     out.source.truncated = !!src.truncated;
     out.source.rowLimit = rowLimitOf(src.rowLimit);
     var sc = isObj(src.scope) ? src.scope : null;
@@ -1608,8 +2062,9 @@
         id: str(g.id) || 'n' + (i + 1), name: str(g.name), vrf: str(g.vrf), family: g.family === 6 ? 6 : 4,
         category: CATEGORIES[g.category] ? g.category : 'hosts', tier: str(g.tier) || 'app',
         kind: g.kind === 'same' || g.kind === 'net' ? g.kind : 'one',
-        hosts: (Array.isArray(g.hosts) ? g.hosts : []).filter(function (h) { return isObj(h) && typeof h.ip === 'string' && parseIp(h.ip); })
-          .map(function (h) { return { ip: h.ip, name: str(h.name) }; }),
+        // A host is an address, or for an imported group a prefix, with its own VRF when the group spans several.
+        hosts: (Array.isArray(g.hosts) ? g.hosts : []).filter(function (h) { return isObj(h) && typeof h.ip === 'string' && parseCidr(h.ip); })
+          .map(function (h) { var o = { ip: h.ip, name: str(h.name) }; if (h.vrf && typeof h.vrf === 'string') o.vrf = h.vrf; return o; }),
         description: str(g.description)
       };
       var c = o.kind === 'net' && typeof g.cidr === 'string' ? parseCidr(g.cidr) : null;
@@ -1631,7 +2086,7 @@
         id: id, enabled: r.enabled !== false, action: r.action === 'deny' ? 'deny' : 'allow',
         sources: strList(r.sources), destinations: strList(r.destinations),
         ports: uniqPorts((Array.isArray(r.ports) ? r.ports : []).filter(validPort)), allTraffic: !!r.allTraffic,
-        description: str(r.description), autoDescription: !!r.autoDescription, origin: r.origin === 'manual' ? 'manual' : 'observed',
+        description: str(r.description), autoDescription: !!r.autoDescription, origin: ORIGINS[r.origin] ? r.origin : 'observed',
         evidence: e ? {
           flows: +e.flows || 0, bytes: +e.bytes || 0, pairs: +e.pairs || 0, seen: strList(e.seen),
           policies: (Array.isArray(e.policies) ? e.policies : []).filter(function (x) { return isObj(x) && typeof x.name === 'string'; })
@@ -1691,6 +2146,11 @@
     formatLabelsText: formatLabelsText,
     autoDescription: autoDescription,
     draftKey: draftKey,
+    versionKey: versionKey,
+    draftVersion: draftVersion,
+    topVersion: topVersion,
+    importKey: importKey,
+    uniqueName: uniqueName,
     deriveRules: deriveRules,
     newPolicy: newPolicy,
     buildPolicy: buildPolicy,
@@ -1723,6 +2183,19 @@
     shortTime: shortTime,
     toDraftDoc: toDraftDoc,
     fromDraftDoc: fromDraftDoc,
+    flowPortKey: flowPortKey,
+    replayFlowKey: replayFlowKey,
+    replayDecider: replayDecider,
+    compileReplay: compileReplay,
+    replayDecideCompiled: replayDecideCompiled,
+    replaySpl: replaySpl,
+    replayOutputSpl: replayOutputSpl,
+    replayHash: replayHash,
+    replayUploads: replayUploads,
+    DEFAULT_TOKEN: DEFAULT_TOKEN,
+    readPolicyFile: readPolicyFile,
+    readNogFile: readNogFile,
+    importPolicy: importPolicy,
     shortList: shortList
   };
 }));

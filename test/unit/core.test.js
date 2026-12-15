@@ -1050,3 +1050,297 @@ test('hosts outside NOGs with different dependencies share one proposed NOG per 
   // Proposed NOG bodies pass the schema.
   core.toNogBodies(p, {}).forEach(function (b) { assert.ok(schema('nog', b).ok, b.name); });
 });
+
+test('the core VERSION, written into exports and the PDF, is the app version in app.conf', function () {
+  var conf = fs.readFileSync(path.join(W, 'hypershield_adm/default/app.conf'), 'utf8');
+  var versions = conf.split('\n').filter(function (l) { return /^version\s*=/.test(l); }).map(function (l) { return l.split('=')[1].trim(); });
+  assert.ok(versions.length >= 2, 'app.conf has [id] and [launcher] versions');
+  versions.forEach(function (v) { assert.equal(v, core.VERSION); });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(W, 'package.json'), 'utf8')).version, core.VERSION, 'package.json');
+});
+
+test('draft versions: keys, numbers, and drafts saved before versions', function () {
+  var k = core.draftKey('invoice', 'prod');
+  assert.equal(core.versionKey(k, 3), 'p.invoice.prod~3');
+  // "~" in an application or VRF name is written as _007e, so a version key never equals a draft key.
+  assert.equal(core.draftKey('a~1', 'prod'), 'p.a_007e1.prod');
+  assert.notEqual(core.draftKey('invoice~2', 'prod'), core.versionKey(core.draftKey('invoice', 'prod'), 2));
+  assert.equal(core.draftVersion({ version: 4 }), 4);
+  assert.equal(core.draftVersion({ version: '2' }), 2);
+  [null, {}, { version: 0 }, { version: -3 }, { version: 'x' }].forEach(function (r) { assert.equal(core.draftVersion(r), 1); });
+  assert.match(core.importKey(Date.UTC(2026, 11, 15), 'a9_Z!x'), /^i\.[0-9a-z]+\.a9Zx$/);
+  assert.notEqual(core.importKey(1, 'a'), core.importKey(1, 'b'));
+});
+
+test('uniqueName keeps a free name and numbers a taken one', function () {
+  assert.equal(core.uniqueName('invoice-allow', []), 'invoice-allow');
+  assert.equal(core.uniqueName('invoice-allow', ['invoice-allow']), 'invoice-allow-2');
+  assert.equal(core.uniqueName('invoice-allow', ['invoice-allow', 'invoice-allow-2']), 'invoice-allow-3');
+  assert.equal(core.uniqueName('', []), 'imported-policy');
+  var long = new Array(64).join('a');   // 63 characters
+  var n = core.uniqueName(long, [long]);
+  assert.equal(n.length, 63);
+  assert.match(n, /^a+-2$/);
+  assert.equal(core.uniqueName('constructor', ['x']), 'constructor');
+});
+
+test('imported drafts keep their kind, file name, rule origins and prefix members', function () {
+  var doc = { version: 1, kind: 'import', app: 'ignored', name: 'inv', namespace: 'hypershield', source: { file: 'inv.yaml', earliest: '' },
+    nogs: [{ name: 'g1', vrf: 'prod', hosts: [{ ip: '10.1.0.0/16' }, { ip: '10.2.0.5' }, { ip: '10.3.0.0/40' }] },
+      { name: 'g2', vrf: '', hosts: [{ ip: '10.9.0.0/24', vrf: 'blue' }, { ip: '10.9.0.0/24', vrf: 'red' }] }],
+    rules: [{ id: 'r1', origin: 'import', sources: ['g1'], destinations: ['g2'], ports: [{ protocol: 'TCP', port: 443 }] },
+      { id: 'r2', origin: 'replay', sources: ['g1'], destinations: ['g2'], allTraffic: true }, { id: 'r3', origin: 'other' }] };
+  var p = core.fromDraftDoc(JSON.stringify(doc));
+  assert.equal(p.kind, 'import');
+  assert.equal(p.app, '');
+  assert.equal(p.source.file, 'inv.yaml');
+  assert.deepEqual(p.rules.map(function (r) { return r.origin; }), ['import', 'replay', 'observed']);
+  assert.deepEqual(p.nogs[0].hosts.map(function (h) { return h.ip; }), ['10.1.0.0/16', '10.2.0.5'], 'a bad prefix is dropped');
+  assert.deepEqual(p.nogs[1].hosts, [{ ip: '10.9.0.0/24', name: '', vrf: 'blue' }, { ip: '10.9.0.0/24', name: '', vrf: 'red' }]);
+  // Members resolve with the host's own VRF, and the NOG body lists each prefix once with both VRFs.
+  var g2 = core.makeResolver(p.nogs, {}, 'd')('g2');
+  assert.deepEqual(g2.members.map(function (m) { return m.vrf + '|' + m.cidr.text; }), ['blue|10.9.0.0/24', 'red|10.9.0.0/24']);
+  var bodies = core.toNogBodies(p, {});
+  var b2 = bodies.filter(function (b) { return b.name === 'g2'; })[0];
+  assert.deepEqual(b2.spec.cidrs, ['10.9.0.0/24']);
+  assert.deepEqual(b2.spec.virtualNetwork, { vrfs: ['blue', 'red'] });
+  // A draft of an application is unchanged by the import fields: no file name in its source.
+  assert.equal('file' in core.fromDraftDoc({ version: 1, app: 'x', rules: [] }).source, false);
+});
+
+var jsyaml = require(path.join(W, 'hypershield_adm/appserver/static/js-yaml.js'));
+
+test('a downloaded policy and NOG file import back to the same rules and groups, from YAML and from JSON', function () {
+  var p = build();
+  p.rules[1].enabled = false;
+  p.rules[2].allTraffic = true;
+  p.rules[3].action = 'deny';
+  var body = core.toRestBody(p), enabled = p.rules.filter(function (r) { return r.enabled; });
+  var yamlText = core.toYaml(body, core.headerComments(p, 'policy', IDX));
+  [yamlText, core.toJson(body)].forEach(function (text, i) {
+    var r = core.readPolicyFile(text, jsyaml);
+    assert.deepEqual(r.errors, [], i ? 'JSON' : 'YAML');
+    assert.deepEqual(r.notes, []);
+    assert.equal(r.name, p.name);
+    assert.equal(r.namespace, p.namespace);
+    assert.deepEqual(r.labels, p.labels);
+    assert.deepEqual(r.rules.map(function (x) { return [x.action, x.sources, x.destinations, x.allTraffic, x.allTraffic ? [] : x.ports, x.description, x.origin]; }),
+      enabled.map(function (x) { return [x.action, x.sources, x.destinations, x.allTraffic, x.allTraffic ? [] : core.uniqPorts(x.ports), x.description, 'import']; }));
+  });
+  var bodies = core.toNogBodies(p, IDX);
+  assert.ok(bodies.length >= 2, 'the fixture proposes NOGs');
+  [core.toYamlDocs(bodies, core.headerComments(p, 'nogs', IDX)), core.toJson(bodies)].forEach(function (text) {
+    var n = core.readNogFile(text, jsyaml);
+    assert.deepEqual(n.errors, []);
+    assert.deepEqual(n.nogs.map(function (g) { return [g.name, g.vrf, g.hosts.map(function (h) { return h.ip; })]; }),
+      bodies.map(function (b) { return [b.name, b.spec.virtualNetwork.vrfs[0], b.spec.cidrs.map(function (c) { return c.replace(/\/(32|128)$/, ''); })]; }));
+  });
+  var imp = core.importPolicy(core.readPolicyFile(yamlText, jsyaml), core.readNogFile(core.toJson(bodies), jsyaml).nogs, { file: 'invoice.yaml', now: '2026-12-15T10:00:00.000Z' });
+  assert.equal(imp.kind, 'import');
+  assert.equal(imp.source.file, 'invoice.yaml');
+  assert.deepEqual(core.fromDraftDoc(JSON.stringify(core.toDraftDoc(imp))), imp, 'an import is saved and read back unchanged');
+  // The import exports the same request body as the policy it came from.
+  assert.deepEqual(core.toRestBody(imp), body);
+  var checks = core.validate(imp, { nogIndex: IDX });
+  assert.equal(checks.counts.error, 0, JSON.stringify(checks.issues.filter(function (x) { return x.level === 'error'; })));
+});
+
+test('policy files that cannot be imported say why', function () {
+  function errs(text) { return core.readPolicyFile(text, jsyaml).errors.join(' | '); }
+  function rule(x) { return JSON.stringify({ name: 'p', spec: { rules: [x] } }); }
+  var ok1 = { action: 'allow', source: { networkRefs: [{ name: 'a' }] }, destination: { networkRefs: [{ name: 'b' }], protoPorts: [{ protocol: 'TCP', port: 443 }] } };
+  assert.equal(errs(''), 'The file is empty.');
+  assert.match(errs('name: p\nspec:\n  rules: [\n'), /^The file is not valid YAML or JSON \(.*line \d+\)\.$/);
+  assert.match(core.readPolicyFile('{"name": ', null).errors[0], /^The file is not valid JSON/);
+  assert.match(errs('[' + rule(ok1).slice(0, -1) + '}, ' + rule(ok1) + ']'), /The file holds 2 policies \(p, p\)\. Import one policy at a time\./);
+  assert.match(errs('name: g\nspec:\n  cidrs: [10.0.0.0/8]\n'), /^This is a NOG file\./);
+  assert.match(errs('a: 1\n'), /^No policy found\./);
+  assert.equal(errs(JSON.stringify({ name: 'p', spec: { rules: [] } })), 'The policy has no rules.');
+  assert.equal(errs(rule({ action: 'permit', source: ok1.source, destination: ok1.destination })), 'Rule 1: action "permit" is not allow or deny.');
+  assert.equal(errs(rule({ action: 'allow', source: {}, destination: ok1.destination })), 'Rule 1 source has no networkRefs.');
+  assert.equal(errs(rule({ action: 'allow', source: { networkRefs: [{}] }, destination: ok1.destination })), 'Rule 1 source, networkRefs item 1 has no name.');
+  assert.equal(errs(rule({ action: 'allow', source: ok1.source, destination: { networkRefs: [{ name: 'b' }], protoPorts: [] } })),
+    'Rule 1 has an empty protoPorts list. Leave protoPorts out for all traffic.');
+  assert.equal(errs(rule({ action: 'allow', source: ok1.source, destination: { networkRefs: [{ name: 'b' }], protoPorts: [{ protocol: 'TCP', port: 8000, endPort: 8080 }] } })),
+    'Rule 1, protoPorts item 1 has endPort, which the replay does not support.');
+  assert.equal(errs(rule({ action: 'allow', source: ok1.source, destination: { networkRefs: [{ name: 'b' }], protoPorts: [{ protocol: 'TCP', port: 0 }, { protocol: 'ICMP', port: 8 }, { protocol: 'SCTP', port: 9 }] } })),
+    'Rule 1, protoPorts item 1: port 0 is not a whole number from 1 to 65535. | Rule 1, protoPorts item 2: ICMP takes no port. | Rule 1, protoPorts item 3: protocol "SCTP" is not TCP, UDP or ICMP.');
+  assert.equal(errs(rule({ action: 'allow', source: { networkRefs: [{ name: 'a' }], protoPorts: [{ protocol: 'TCP', port: 1 }] }, destination: ok1.destination })),
+    'Rule 1 source: protoPorts is not supported by the replay.');
+  // Accepted forms: a name string as a reference, the port as a string of digits, protocol numbers, upper or lower case, and metadata.
+  var r = core.readPolicyFile(JSON.stringify({ metadata: { name: 'm', namespace: 'ns', labels: { app: 'x' } }, spec: { rules: [
+    { action: 'Deny', name: 'r', source: { networkRefs: ['a'] }, destination: { networkRefs: [{ name: 'b' }], protoPorts: [{ protocol: 'tcp', port: '22' }, { protocol: 17, port: 53 }, { protocol: 'icmp' }] } }] } }), jsyaml);
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual([r.name, r.namespace, r.labels], ['m', 'ns', [['app', 'x']]]);
+  assert.deepEqual(r.rules[0].ports, [{ protocol: 'TCP', port: 22 }, { protocol: 'UDP', port: 53 }, { protocol: 'ICMP' }]);
+  assert.equal(r.rules[0].action, 'deny');
+  assert.deepEqual(r.notes, ['Rule 1: name is not used by the replay.']);
+});
+
+test('YAML in an imported file is read with the failsafe schema, and names cannot reach Object.prototype', function () {
+  var text = 'name: yes\nnamespace: 2026-12-15\nlabels:\n  __proto__: x\n  on: off\nspec:\n  rules:\n  - description: 12:30\n    action: allow\n' +
+    '    source: {networkRefs: [{name: constructor}]}\n    destination: {networkRefs: [{name: __proto__}]}\n';
+  var r = core.readPolicyFile(text, jsyaml);
+  assert.deepEqual(r.errors, []);
+  assert.deepEqual([r.name, r.namespace, r.rules[0].description], ['yes', '2026-12-15', '12:30']);
+  assert.deepEqual(r.labels, [['__proto__', 'x'], ['on', 'off']]);
+  assert.deepEqual([r.rules[0].sources, r.rules[0].destinations, r.rules[0].allTraffic], [['constructor'], ['__proto__'], true]);
+  assert.equal(({}).x, undefined);
+  assert.throws(function () { jsyaml.safeLoad('a: !!js/function "function () {}"'); }, /unknown tag/);
+  // CVE-2026-59869 (merge-key chains, fixed in 3.15.0): the bundled js-yaml stops such a chain.
+  var chain = 'a0: &a0 { k0: 0 }\n';
+  for (var i = 1; i < 300; i++) chain += 'a' + i + ': &a' + i + ' { <<: *a' + (i - 1) + ', k' + i + ': ' + i + ' }\n';
+  assert.throws(function () { jsyaml.safeLoad(chain); }, /maxTotalMergeKeys/);
+  assert.match(fs.readFileSync(path.join(W, 'hypershield_adm/appserver/static/js-yaml.js'), 'utf8').slice(0, 60), /^\/\*! js-yaml 3\.15\.1 /);
+  var dup = core.readPolicyFile('name: p\nname: q\nspec: {rules: []}\n', jsyaml);
+  assert.match(dup.errors[0], /duplicated mapping key/);
+});
+
+test('NOG files: VRFs, prefixes and hosts, and what cannot be read', function () {
+  var n = core.readNogFile(JSON.stringify([
+    { name: 'one', spec: { cidrs: ['10.1.1.5/32', '10.2.0.0/16', '2001:db8::1'], virtualNetwork: { vrfs: ['prod'] } } },
+    { name: 'two', spec: { description: 'd', cidrs: ['10.3.0.0/24'], virtualNetwork: { vrfs: ['blue', 'red'] } } },
+    { name: 'any', spec: { cidrs: [] } }]), jsyaml);
+  assert.deepEqual(n.errors, []);
+  assert.deepEqual(n.notes, ['NOG any has no addresses, so it matches no flows.']);
+  assert.deepEqual(n.nogs.map(function (g) { return [g.name, g.vrf, g.family, g.hosts]; }), [
+    ['one', 'prod', 4, [{ ip: '10.1.1.5', name: '' }, { ip: '10.2.0.0/16', name: '' }, { ip: '2001:db8::1', name: '' }]],
+    ['two', '', 4, [{ ip: '10.3.0.0/24', name: '', vrf: 'blue' }, { ip: '10.3.0.0/24', name: '', vrf: 'red' }]],
+    ['any', '', 4, []]]);
+  var bad = core.readNogFile(JSON.stringify([{ spec: { cidrs: [] } }, { name: 'x', spec: { cidrs: ['10.0.0.1/33', 7] } }, { name: 'x', spec: { cidrs: [] } }]), jsyaml);
+  assert.deepEqual(bad.errors, ['NOG 1 has no name.', 'NOG x: "10.0.0.1/33" is not an address or prefix.', 'NOG x: 7 is not an address or prefix.', 'NOG x is in the file twice.']);
+  assert.match(core.readNogFile('name: p\nspec:\n  rules: []\n', jsyaml).errors[0], /^This is a policy file\./);
+});
+
+test('topVersion: the highest number a draft has used, so deleted numbers are not reused', function () {
+  assert.equal(core.topVersion({ version: 2, max_version: 5 }), 5);
+  assert.equal(core.topVersion({ version: 3 }), 3);
+  assert.equal(core.topVersion({ version: 4, max_version: 2 }), 4);
+  assert.equal(core.topVersion({ max_version: 'x' }), 1);
+  assert.equal(core.topVersion(null), 1);
+});
+
+// ---------- replay ----------
+
+function replayRows() {
+  var rows = M.rows.map(function (r) { return { vrf_name: r.vrf_name, client: r.client, server: r.server, server_port: r.server_port, proto: r.proto }; });
+  // Every client with every server on a few ports, in the fixture's VRF and in another, plus protocols protoPorts cannot name.
+  var hosts = [];
+  M.rows.forEach(function (r) { [r.client, r.server].forEach(function (h) { if (hosts.indexOf(h) < 0) hosts.push(h); }); });
+  hosts.push('10.20.9.200', '2001:db8:20::5', '2001:db8:99::1', '192.0.2.10');
+  var more = [['TCP', '443'], ['TCP', '5432'], ['UDP', '53'], ['UDP', '123'], ['ICMP', ''], ['112', ''], ['TCP', '0'], ['ICMPv6', '']];
+  hosts.forEach(function (c) {
+    hosts.forEach(function (s) {
+      if (c === s) return;
+      more.forEach(function (p, i) { rows.push({ vrf_name: i % 3 ? 'prod' : 'lab', client: c, server: s, proto: p[0], server_port: p[1] }); });
+    });
+  });
+  return rows;
+}
+
+function parity(p, idx, rows) {
+  var decide = core.replayDecider(p, idx), comp = core.compileReplay(p, idx), bad = [];
+  rows.forEach(function (row) {
+    var a = decide(row), b = core.replayDecideCompiled(comp, row);
+    if (a.n !== b.n || a.action !== b.action) bad.push({ row: row, decider: a, compiled: b });
+  });
+  return { comp: comp, bad: bad };
+}
+
+test('replay: the compiled tables decide every flow as the policy does', function () {
+  var rows = replayRows();
+  assert.ok(rows.length > 5000, rows.length + ' flows');
+  var p = build();
+  var r = parity(p, IDX, rows);
+  assert.deepEqual(r.bad.slice(0, 3), [], r.bad.length + ' differ');
+  // The fixture's own flows: what the policy allows today stays allowed, except where the checks say why.
+  var decide = core.replayDecider(p, IDX);
+  var allowed = M.rows.filter(function (row) { return decide(row).action === 'allow'; }).length;
+  assert.ok(allowed >= M.rows.length - 4, allowed + ' of ' + M.rows.length + ' fixture flows allowed');
+  assert.deepEqual(r.comp.unknown, []);
+  assert.equal(r.comp.rules.length, p.rules.filter(function (x) { return x.enabled; }).length);
+});
+
+test('replay: deny rules, rule order, all traffic, disabled rules, draft and unknown NOGs, IPv6 and any-VRF members', function () {
+  var p = build();
+  var deny = JSON.parse(JSON.stringify(p.rules[0]));
+  deny.id = 'rdeny'; deny.action = 'deny';
+  p.rules.unshift(deny);                         // the first rule now denies what rule 2 allows
+  p.rules[3].enabled = false;                    // a disabled rule decides nothing
+  p.rules[4].allTraffic = true;                  // all traffic between two groups
+  p.rules.push({ id: 'rv6', enabled: true, action: 'allow', sources: ['v6-clients'], destinations: ['wide'], ports: [{ protocol: 'TCP', port: 443 }],
+    allTraffic: false, description: '', autoDescription: false, origin: 'manual', evidence: null });
+  p.rules.push({ id: 'runk', enabled: true, action: 'allow', sources: ['no-such-nog'], destinations: ['wide'], ports: [], allTraffic: true,
+    description: '', autoDescription: false, origin: 'manual', evidence: null });
+  p.nogs.push({ id: 'n90', name: 'v6-clients', vrf: '', family: 6, category: 'hosts', tier: 'app', kind: 'one', description: '',
+    hosts: [{ ip: '2001:db8:20::5', name: '' }, { ip: '2001:db8:99::/48', name: '' }] });
+  p.nogs.push({ id: 'n91', name: 'wide', vrf: 'prod', family: 4, category: 'hosts', tier: 'app', kind: 'one', description: '',
+    hosts: [{ ip: '10.0.0.0/8', name: '' }, { ip: '192.0.2.0/24', name: '', vrf: 'lab' }, { ip: '2001:db8::/32', name: '' }] });
+  // A draft NOG named like a lookup NOG replaces it: corp-dns now holds only one address.
+  p.nogs.push({ id: 'n92', name: 'corp-dns', vrf: 'prod', family: 4, category: 'hosts', tier: 'app', kind: 'one', description: '',
+    hosts: [{ ip: '10.0.0.53', name: '' }] });
+  var r = parity(p, IDX, replayRows());
+  assert.deepEqual(r.bad.slice(0, 3), [], r.bad.length + ' differ');
+  assert.deepEqual(r.comp.unknown, ['no-such-nog']);
+  assert.ok(r.comp.v6.length >= 2, 'IPv6 prefixes are matched by cidrmatch');
+  assert.ok(r.comp.lens.some(function (l) { return l.len === 8 && l.mask === '255.0.0.0'; }), 'the /8 prefix length is listed');
+  assert.ok(r.comp.members.some(function (m) { return m.k === '*|2001:db8:20::5'; }), 'an IPv6 host is an exact key, in any VRF');
+  assert.ok(r.comp.members.some(function (m) { return m.k === 'lab|192.0.2.0/24'; }), 'a host with its own VRF');
+  var decide = core.replayDecider(p, IDX), first = M.rows[0];
+  assert.deepEqual(decide(first), { n: 1, id: 'rdeny', action: 'deny' }, 'the deny rule in front decides');
+  assert.equal(decide({ vrf_name: 'prod', client: '2001:db8:99::7', server: '2001:db8:1::1', proto: 'TCP', server_port: '443' }).id, 'rv6');
+  assert.equal(decide({ vrf_name: 'prod', client: '2001:db8:99::7', server: '2001:db8:1::1', proto: 'TCP', server_port: '80' }).action, 'deny');
+});
+
+test('replay: port keys and the search text', function () {
+  assert.equal(core.flowPortKey('TCP', '443'), 'TCP/443');
+  assert.equal(core.flowPortKey('6', 22), 'TCP/22');
+  assert.equal(core.flowPortKey('udp', '53'), 'UDP/53');
+  assert.equal(core.flowPortKey('ICMPv6', ''), 'ICMP');
+  [['TCP', '0'], ['TCP', '70000'], ['TCP', ''], ['112', ''], ['GRE', '1']].forEach(function (x) { assert.equal(core.flowPortKey(x[0], x[1]), null, x.join(' ')); });
+  var p = build(), comp = core.compileReplay(p, IDX);
+  var spl = core.replaySpl(comp, { base: 'search `hs_adm_pairs("prod", "*", "*", "one")`', app: 'in"voice', members: 'hs_rp_m.csv', ports: 'hs_rp_p.csv' });
+  assert.match(spl, /^search `hs_adm_pairs\("prod", "\*", "\*", "one"\)` \| eval hs_ca=/);
+  assert.match(spl, /\| where hs_ca=="in\\"voice" OR hs_sa=="in\\"voice"/, 'the application is quoted');
+  assert.match(spl, /\| lookup hs_rp_m\.csv k AS hs_ck OUTPUT s AS hs_s \| lookup hs_rp_m\.csv k AS hs_sk OUTPUT d AS hs_d \| lookup hs_rp_p\.csv pk AS hs_pk OUTPUT r AS hs_pl/);
+  assert.ok(spl.indexOf('mvfind') < 0 && spl.indexOf('like(hs_') < 0, 'no regular expression per rule token');
+  assert.match(spl, /category=case\(/);
+  assert.ok(spl.indexOf(' fk AS hs_fk') < 0, 'no kept lookup without a kept file');
+  var withKept = core.replaySpl(comp, { base: 'search x', members: 'm.csv', ports: 'p.csv', kept: 'k.csv' });
+  assert.match(withKept, /hs_fk=vrf_name\."\|"\.client\."\|"\.server\."\|"\.if\(hs_pk=="\*", "P\/"\.hs_pr, hs_pk\)/);
+  assert.match(withKept, /\| lookup p\.csv pk AS hs_pk OUTPUT r AS hs_pl \| lookup k\.csv fk AS hs_fk OUTPUT kept AS hs_kept \| eval /);
+  // The key the search builds is the key the tab saves: the same parts for a port, ICMP and a protocol without ports.
+  assert.equal(core.replayFlowKey({ vrf_name: 'prod', client: '10.0.0.1', server: '10.0.0.2', proto: 'TCP', server_port: '443' }), 'prod|10.0.0.1|10.0.0.2|TCP/443');
+  assert.equal(core.replayFlowKey({ vrf_name: 'prod', client: 'a', server: 'b', proto: 'ICMPv6', server_port: '0' }), 'prod|a|b|ICMP');
+  assert.equal(core.replayFlowKey({ vrf_name: 'prod', client: 'a', server: 'b', proto: '112', server_port: '0' }), 'prod|a|b|P/112');
+  assert.match(spl, / \| fields - hs_pr hs_pn hs_pk /);
+  comp.lens.forEach(function (l) { assert.ok(spl.indexOf('ipmask("' + l.mask + '", client)."/' + l.len + '"') > 0, 'mask for /' + l.len); });
+});
+
+test('replay: the output stage keeps the sums and the changed flows, most flows first', function () {
+  var o = core.replayOutputSpl();
+  assert.match(o, /^ \| eval hs_rk=coalesce\(hs_rule, "00000"\), hs_kept=if\(hs_kept=="1", 1, null\(\)\) \| fields vrf_name client /);
+  assert.match(o, / first_seen last_seen seen policy hs_fk hs_kept hs_rk hs_decision category \|/);
+  assert.equal((o.match(/appendpipe/g) || []).length, 1);
+  assert.match(o, /stats count AS pairs sum\(flows\) AS flows sum\(bytes\) AS bytes sum\(hs_kept\) AS kept BY category hs_rk/);
+  assert.match(o, /where hs_row="sum" OR category="would_deny" OR category="would_allow"/);
+  assert.match(o, /sort 0 hs_ord -flows$/);
+  assert.equal(core.compileReplay(build(), IDX).rules[0].token, '00001', 'rule tokens start after the default deny');
+});
+
+test('replay: compiled tables go to Splunk inside one SPL string per 20,000 rows', function () {
+  var rows = [{ k: 'pr"od|10.0.0.1', s: '00001,00002', d: '' }, { k: '*|10.0.0.0/8', s: '', d: '00003' }, { k: 'a\\b|::1', s: '00004', d: null }];
+  var u = core.replayUploads(rows, ['k', 's', 'd'], 'hs_adm_rp_x_m.csv');
+  assert.equal(u.searches.length, 1);
+  // The separators are a real line break and a real tab: SPL strings have no \n or \t escapes.
+  var m = /^\| makeresults \| eval hs_r=split\("((?:[^"\\]|\\.)*)", "\n"\) \| mvexpand hs_r \| eval hs_f=split\(hs_r, "\t"\), k=mvindex\(hs_f, 0\), k=if\(len\(k\)>0, k, null\(\)\), s=mvindex\(hs_f, 1\), .* \| fields k s d \| outputlookup create_context=user hs_adm_rp_x_m\.csv$/.exec(u.searches[0]);
+  assert.ok(m, u.searches[0]);
+  assert.equal(m[1].replace(/\\(.)/g, '$1'), 'pr"od|10.0.0.1\t00001,00002\t\n*|10.0.0.0/8\t\t00003\na\\b|::1\t00004\t', 'SPL unescaping gives back the rows');
+  var many = [];
+  for (var i = 0; i < 45; i++) many.push({ k: 'v|10.0.0.' + i, s: '00001', d: '' });
+  var c = core.replayUploads(many, ['k', 's', 'd'], 'f.csv', 20).searches;
+  assert.equal(c.length, 3);
+  assert.ok(!/append=true/.test(c[0]) && /outputlookup create_context=user append=true f\.csv$/.test(c[1]) && /append=true/.test(c[2]));
+  assert.equal(core.replayUploads([], ['k'], 'f.csv').searches.length, 1, 'an empty table still replaces the file');
+  assert.match(core.replayUploads([{ k: 'a\tb' }], ['k'], 'f.csv').error, /has a tab or a line break/);
+});

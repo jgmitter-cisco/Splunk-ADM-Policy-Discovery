@@ -17,7 +17,7 @@
 
 <form version="1.1" theme="dark" script="hs_adm_map.js" stylesheet="hs_adm_map.css,hs_adm_policy.css">
   <label>ADM Map</label>
-  <description>Application dependency map from Smart Switch DPU IPFIX and DPU policy logs, grouped by Hypershield network object groups. Source and Destination prefixes narrow the map inside the VRF (! in front leaves a prefix out). Press Submit to search with the inputs. The Policy tab turns the dependencies of one application, or with All applications of everything on the map, into allow rules you can edit and download.</description>
+  <description>Application dependency map from Smart Switch DPU IPFIX and DPU policy logs, grouped by Hypershield network object groups. Source and Destination prefixes narrow the map inside the VRF (! in front leaves a prefix out). Press Submit to search with the inputs. The Policy tab turns the dependencies of one application, or with All applications of everything on the map, into allow rules you can edit and download. The Replay tab shows which of the flows on the map a policy would allow or deny.</description>
   <!-- The map searches when Submit is pressed (and once when the page opens), so a half-typed prefix never starts a search. -->
   <fieldset submitButton="true" autoRun="true">
     <input type="time" token="tr">

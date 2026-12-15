@@ -61,6 +61,15 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
     function p(x) { return (x < 10 ? '0' : '') + x; }
     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
   }
+  // Local time with its offset from UTC, as "2026-12-15 12:20 UTC-08:00": the replay's own time range is written in
+  // Splunk's time zone, so a time next to it says which zone it is in.
+  function fmtStamp(sec) {
+    if (!sec) return '';
+    var d = new Date(sec * 1000), off = -d.getTimezoneOffset(), sign = off < 0 ? '-' : '+';
+    function p(x) { return (x < 10 ? '0' : '') + x; }
+    off = Math.abs(off);
+    return fmtEpoch(sec) + ' UTC' + sign + p(Math.floor(off / 60)) + ':' + p(off % 60);
+  }
   function errText(err) {
     var d = err && err.data, m = d && d.messages && d.messages[0];
     if (m && m.text) return m.text;
@@ -85,7 +94,8 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
       user: '', userAsked: false,
       view: 'grouped', sel: dict(), selKey: null, expanded: dict(), showYaml: false, showAllChecks: false,
       ctx: null, derived: null, checks: null, uncov: [],
-      msg: null, msgTimer: null, edit: null, modal: null, inerted: [], opener: null, flashId: null, saving: false
+      msg: null, msgTimer: null, edit: null, modal: null, inerted: [], opener: null, flashId: null, saving: false,
+      edTarget: null      // the policy the rule editor changes when the Replay tab opens it: { policy, onSave }
     };
 
     root.classList.add('hsp');
@@ -129,6 +139,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         if (opts.onNogs) opts.onNogs();
         // Hidden, carry on loading the draft, so that Policy YAML on the map can make the file at once.
         if (st.visible) refresh(); else current(false);
+        if (opts.onState) opts.onState();
       });
     }
 
@@ -159,11 +170,68 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         });
     }
 
+    // Records that match a KV store query (a plain object), with the given fields, sort and limit.
+    function kvQuery(query, params, cb) {
+      var q = { query: JSON.stringify(query), output_mode: 'json' };
+      Object.keys(params || {}).forEach(function (k) { q[k] = params[k]; });
+      service.request('storage/collections/data/' + COLLECTION, 'GET', q, {}, undefined, {}, function (err, resp) {
+        var list = resp && resp.data;
+        cb(err, err ? null : (Array.isArray(list) ? list : []));
+      });
+    }
+    function kvDeleteWhere(query, cb) {
+      service.request('storage/collections/data/' + COLLECTION, 'DELETE', { query: JSON.stringify(query) }, {}, undefined, {},
+        function (err) { cb(err); });
+    }
+
+    // The fields a draft record keeps. A record read back also carries _user, which is not written again.
+    var REC_FIELDS = ['app', 'vrf', 'name', 'namespace', 'created_by', 'created_at', 'updated_by', 'updated_at', 'earliest', 'latest',
+      'doc', 'kind', 'scope_key', 'scope', 'file'];
+    function copyRecord(rec, key, version) {
+      var o = { _key: key };
+      REC_FIELDS.forEach(function (f) { if (rec[f] != null) o[f] = rec[f]; });
+      o.draft = rec.draft || keyOfDraft(rec._key);
+      o.version = version;
+      return o;
+    }
+    // The draft key of a record: its own key, or for an older version the key before "~".
+    function keyOfDraft(key) { var i = String(key).indexOf('~'); return i >= 0 ? String(key).slice(0, i) : String(key); }
+
+    // The saved versions of cur's draft, newest first: [{ version, key, updated_at, updated_by, latest }].
+    // The latest is the record under the draft key; older ones carry draft = that key.
+    function loadVersions(cur) {
+      var latest = cur.latest;
+      if (!latest) { cur.versions = []; return; }
+      var top = { version: core.draftVersion(latest), key: cur.key, updated_at: latest.updated_at, updated_by: latest.updated_by, latest: true };
+      cur.versions = [top];
+      cur.versionsError = '';
+      kvQuery({ draft: cur.key }, { fields: '_key,version,updated_at,updated_by', sort: 'version:-1', limit: 1000 }, function (err, list) {
+        if (cur.latest !== latest) return;    // saved or reloaded meanwhile: a newer listing follows
+        if (err) {
+          cur.versionsError = 'Older versions could not be listed (' + errText(err) + ').';
+        } else {
+          var seen = dict();
+          seen[top.version] = 1;
+          list.forEach(function (r) {
+            var v = core.draftVersion(r);
+            if (r._key === cur.key || seen[v] || r._key !== core.versionKey(cur.key, v)) return;
+            seen[v] = 1;
+            cur.versions.push({ version: v, key: r._key, updated_at: r.updated_at, updated_by: r.updated_by, latest: false });
+          });
+          cur.versions.sort(function (a, b) { return b.version - a.version; });
+        }
+        if (st.visible && st.cur === cur) render();
+      });
+    }
+
     function loadDraft(cur) {
       cur.loading = true;
       kvFind(cur.key, function (err, data) {
         cur.loading = false;
         cur.loaded = true;
+        cur.viewing = 0;
+        cur.latest = null;
+        cur.versions = [];
         if ((err && err.status === 404) || (!err && !data)) {
           cur.record = null;
         } else if (err) {
@@ -176,14 +244,50 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
             'application ' + data.app) + ', VRF ' + data.vrf + ', so it was not opened. Saving asks before it replaces that record.';
         } else {
           cur.record = data;
+          cur.latest = data;
           try {
             cur.policy = core.fromDraftDoc(data.doc);
           } catch (e) {
             cur.policy = null;
             cur.kvError = 'The saved draft could not be read (' + e.message + '). Saving replaces it.';
           }
+          loadVersions(cur);
         }
+        if (!cur.kvError) loadReplay(cur);
         if (st.visible && (st.cur === cur || st.prompt === cur)) refresh();
+        if (opts.onState) opts.onState();
+      });
+    }
+
+    // Opens one saved version: the latest (read again, in case someone saved since) or an older, read-only one.
+    function openVersion(cur, n) {
+      var v = null;
+      (cur.versions || []).forEach(function (x) { if (x.version === n) v = x; });
+      if (!v) return;
+      if (cur.dirty && !window.confirm('Drop your unsaved changes and open version ' + n + '?')) { render(); return; }
+      st.sel = dict();
+      if (v.latest) {
+        cur.dirty = false;
+        cur.kvError = '';
+        loadDraft(cur);
+        render();
+        return;
+      }
+      kvFind(v.key, function (err, rec) {
+        if (st.cur !== cur) return;
+        if (err || !rec) {
+          flash(err ? 'Could not open version ' + n + ': ' + errText(err) + '.' : 'Version ' + n + ' is no longer saved.', 'err');
+          loadVersions(cur);
+          return;
+        }
+        var pol;
+        try { pol = core.fromDraftDoc(rec.doc); } catch (e) { flash('Version ' + n + ' could not be read (' + e.message + ').', 'err'); return; }
+        cur.policy = pol;
+        cur.record = rec;
+        cur.viewing = n;
+        cur.dirty = false;
+        loadReplay(cur);
+        flash('Opened version ' + n + '. Older versions are read-only: Save as new version keeps your changes as the latest.', 'ok');
       });
     }
 
@@ -238,7 +342,8 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
       var cur = st.cache[key];
       if (!cur) {
         cur = st.cache[key] = { key: key, kind: subj.kind, app: subj.app, vrf: ctx.vrf, scopeKey: subj.scopeKey || '', label: subj.label,
-          policy: null, record: null, dirty: false, loaded: false, loading: false, kvError: '' };
+          policy: null, record: null, dirty: false, loaded: false, loading: false, kvError: '',
+          latest: null, versions: [], viewing: 0, versionsError: '' };
       }
       // With All applications the tab offers the VRF policy first. Its draft loads meanwhile, so the button can say
       // whether it opens a saved one.
@@ -326,15 +431,71 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
 
     // ---------- drafts ----------
 
+    // The record for a draft as it is now: under the draft key, as version n. top is the highest version number the
+    // draft has used, kept so that a deleted latest version's number is not used again. cur is the Policy tab's draft,
+    // or from the Replay tab an imported policy: { key, kind, app, vrf, scopeKey, policy }.
+    function draftRecord(cur, existing, n, top) {
+      var now = Math.floor(Date.now() / 1000), p = cur.policy;
+      var rec = {
+        _key: cur.key, draft: cur.key, version: n, max_version: Math.max(n, top || 0), app: cur.app, vrf: cur.vrf || '*', name: p.name, namespace: p.namespace,
+        created_by: existing ? existing.created_by : st.user, created_at: existing ? existing.created_at : now,
+        updated_by: st.user, updated_at: now,
+        earliest: p.source.earliest || '', latest: p.source.latest || '',
+        doc: JSON.stringify(core.toDraftDoc(p))
+      };
+      if (cur.kind === 'scope') {
+        rec.kind = 'scope';
+        rec.scope_key = cur.scopeKey;
+        rec.scope = (p.source.scope && p.source.scope.text) || 'every prefix';
+      } else if (cur.kind === 'import') {
+        rec.kind = 'import';
+        rec.file = p.source.file || '';
+      }
+      return rec;
+    }
+
+    function saveFailed(err) {
+      st.saving = false;
+      var why = err.status === 404 ? ' The ' + COLLECTION + ' collection was not found. Restart Splunk if the app was just installed or upgraded.' :
+        err.status === 403 ? ' Saving needs write access to the ' + COLLECTION + ' collection (roles admin, power or sc_admin).' : '';
+      flash('Could not save: ' + errText(err) + '.' + why, 'err');
+    }
+
+    function saved(cur, rec, text) {
+      var prev = cur.replay && cur.replay.data;
+      st.saving = false;
+      cur.record = rec;
+      cur.latest = rec;
+      cur.viewing = 0;
+      cur.dirty = false;
+      cur.kvError = '';
+      loadVersions(cur);
+      carryReplay(cur, prev, core.draftVersion(rec));
+      flash(text, 'ok');
+    }
+    // A replay of unsaved changes holds for the version they are saved as, when its rules and NOGs are the same. Until
+    // then it is kept only on this page (replaySaved).
+    function carryReplay(cur, prev, version) {
+      if (!prev || prev.rec.hash !== core.replayHash(cur.policy)) { loadReplay(cur); return; }
+      var copy = {};
+      Object.keys(prev.rec).forEach(function (k) { if (k !== '_user' && k !== 'unsaved') copy[k] = prev.rec[k]; });
+      copy._key = 'r.' + cur.key + '~' + version;
+      copy.version = version;
+      service.request('storage/collections/data/' + REPLAYS + '/batch_save', 'POST', {}, {}, JSON.stringify([copy]),
+        { 'Content-Type': 'application/json' }, function () { loadReplay(cur); });
+    }
+
+    // Save draft: writes over the latest version. Older versions are read-only, so on one of them it saves a new version.
     function save() {
       var cur = st.cur;
       if (!cur || st.saving) return;
+      if (cur.viewing) { saveAsNew(); return; }
       st.saving = true;
       render();
       kvFind(cur.key, function (err, existing) {
         if (err && err.status !== 404) { st.saving = false; flash('Could not save: ' + errText(err) + '.', 'err'); return; }
         if (err) existing = null;
-        if (existing && (!cur.record || existing.updated_at !== cur.record.updated_at)) {
+        if (existing && (!cur.latest || existing.updated_at !== cur.latest.updated_at)) {
           var who = existing.updated_by || 'Someone';
           if (!window.confirm(who + ' saved this draft at ' + fmtEpoch(existing.updated_at) + ', after you opened it. Replace that version with yours?')) {
             st.saving = false;
@@ -342,38 +503,48 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
             return;
           }
         }
-        var now = Math.floor(Date.now() / 1000), p = cur.policy;
-        var rec = {
-          _key: cur.key, app: cur.app, vrf: cur.vrf || '*', name: p.name, namespace: p.namespace,
-          created_by: existing ? existing.created_by : st.user, created_at: existing ? existing.created_at : now,
-          updated_by: st.user, updated_at: now,
-          earliest: p.source.earliest || '', latest: p.source.latest || '',
-          doc: JSON.stringify(core.toDraftDoc(p))
-        };
-        if (cur.kind === 'scope') {
-          rec.kind = 'scope';
-          rec.scope_key = cur.scopeKey;
-          rec.scope = (p.source.scope && p.source.scope.text) || 'every prefix';
-        }
+        var n = existing ? core.draftVersion(existing) : 1, rec = draftRecord(cur, existing, n, existing ? core.topVersion(existing) : 1);
         kv('POST', 'batch_save', [rec], function (err2) {
-          st.saving = false;
-          if (err2) {
-            var why = err2.status === 404 ? ' The ' + COLLECTION + ' collection was not found. Restart Splunk if the app was just installed or upgraded.' :
-              err2.status === 403 ? ' Saving needs write access to the ' + COLLECTION + ' collection (roles admin, power or sc_admin).' : '';
-            flash('Could not save: ' + errText(err2) + '.' + why, 'err');
-            return;
-          }
-          cur.record = rec;
-          cur.dirty = false;
-          cur.kvError = '';
-          flash('Draft saved.', 'ok');
+          if (err2) { saveFailed(err2); return; }
+          saved(cur, rec, n > 1 ? 'Draft saved as version ' + n + '.' : 'Draft saved.');
         });
       });
     }
 
+    // Saves cur.policy as the next version of draft cur.key: the latest version stays as it is, read-only, under
+    // <draft key>~<n>, and this one becomes version n + 1, the latest. Someone else's newer save is kept the same way,
+    // so nothing is replaced. cb(err, rec, message).
+    function saveVersionFor(cur, cb) {
+      kvFind(cur.key, function (err, existing) {
+        if (err && err.status !== 404) { cb(err); return; }
+        if (err) existing = null;
+        var v = existing ? core.draftVersion(existing) : 0, next = existing ? core.topVersion(existing) + 1 : 1, recs = [];
+        if (existing) recs.push(copyRecord(existing, core.versionKey(cur.key, v), v));
+        var rec = draftRecord(cur, existing, next, next);
+        recs.push(rec);
+        kv('POST', 'batch_save', recs, function (err2) {
+          if (err2) { cb(err2); return; }
+          cb(null, rec, existing ? 'Saved as version ' + next + '. Version ' + v + ' is kept, read-only.' : 'Draft saved.');
+        });
+      });
+    }
+
+    function saveAsNew() {
+      var cur = st.cur;
+      if (!cur || st.saving) return;
+      st.saving = true;
+      render();
+      saveVersionFor(cur, function (err, rec, text) {
+        if (err) { saveFailed(err); return; }
+        saved(cur, rec, text);
+      });
+    }
+
+    // Discard changes (nothing saved yet), or Delete. Delete removes the version you have open; with two or more
+    // versions a dialog offers that (selected) or all of them.
     function discard() {
       var cur = st.cur;
-      if (!cur.record) {
+      if (!cur.latest) {
         if (cur.dirty && !window.confirm('Drop your changes and rebuild the rules from the map?')) return;
         cur.dirty = false;
         cur.policy = fresh(cur.policy);
@@ -381,15 +552,105 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         flash('Changes dropped. The rules follow the map again.', 'ok');
         return;
       }
+      if ((cur.versions || []).length > 1) { openDeleteDialog(cur); return; }
       if (!window.confirm('Delete the saved draft for ' + cur.label + ' and rebuild the rules from the map? It is deleted for every user.')) return;
-      kv('DELETE', cur.key, null, function (err) {
+      deleteAll(cur);
+    }
+
+    // Every version of the draft. Older versions carry draft = the draft key; the latest is also deleted by its key,
+    // because a draft saved before 1.3 has no draft field.
+    function deleteAll(cur) {
+      kvDeleteWhere({ draft: cur.key }, function (err) {
         if (err && err.status !== 404) { flash('Could not delete the draft: ' + errText(err) + '.', 'err'); return; }
-        cur.record = null;
-        cur.dirty = false;
-        cur.policy = fresh(cur.policy);
-        st.sel = dict();
-        flash('Draft deleted. The rules follow the map again.', 'ok');
+        kv('DELETE', cur.key, null, function (err2) {
+          if (err2 && err2.status !== 404) { flash('Could not delete the draft: ' + errText(err2) + '.', 'err'); return; }
+          cur.record = null;
+          cur.latest = null;
+          cur.versions = [];
+          cur.viewing = 0;
+          cur.dirty = false;
+          cur.policy = fresh(cur.policy);
+          st.sel = dict();
+          loadReplay(cur);
+          flash('Draft deleted. The rules follow the map again.', 'ok');
+        });
       });
+    }
+
+    // One version. An older one is removed by its key. For the latest, the newest older version takes its place under
+    // the draft key, with its own number; max_version keeps the deleted number from being used again.
+    function deleteOne(cur, n) {
+      var latestN = core.draftVersion(cur.latest);
+      var older = (cur.versions || []).filter(function (v) { return !v.latest; });
+      function done(text) {
+        cur.dirty = false;
+        cur.kvError = '';
+        st.sel = dict();
+        loadDraft(cur);
+        flash(text, 'ok');
+      }
+      if (n !== latestN) {
+        kv('DELETE', core.versionKey(cur.key, n), null, function (err) {
+          if (err && err.status !== 404) { flash('Could not delete version ' + n + ': ' + errText(err) + '.', 'err'); return; }
+          done('Version ' + n + ' deleted.');
+        });
+        return;
+      }
+      if (!older.length) { deleteAll(cur); return; }
+      var prev = older[0].version;
+      kvFind(cur.key, function (err, existing) {
+        if (err || !existing) { flash('Could not delete version ' + n + ': ' + (err ? errText(err) : 'it is no longer saved') + '.', 'err'); loadVersions(cur); return; }
+        if (existing.updated_at !== cur.latest.updated_at) {
+          flash((existing.updated_by || 'Someone') + ' saved this draft at ' + fmtEpoch(existing.updated_at) + ', after you opened it, so nothing was deleted. ' +
+            'Open the latest version to see it.', 'err');
+          return;
+        }
+        kvFind(core.versionKey(cur.key, prev), function (err2, rec) {
+          if (err2 || !rec) { flash('Could not delete version ' + n + ': version ' + prev + ' could not be read.', 'err'); loadVersions(cur); return; }
+          var promoted = copyRecord(rec, cur.key, prev);
+          promoted.max_version = core.topVersion(existing);
+          kv('POST', 'batch_save', [promoted], function (err3) {
+            if (err3) { flash('Could not delete version ' + n + ': ' + errText(err3) + '.', 'err'); return; }
+            // The copy under the draft key is now version prev; its old key goes. Should that fail, the list shows prev once.
+            kv('DELETE', core.versionKey(cur.key, prev), null, function () {
+              done('Version ' + n + ' deleted. Version ' + prev + ' is the latest.');
+            });
+          });
+        });
+      });
+    }
+
+    function openDeleteDialog(cur) {
+      if (st.modal) return;
+      var n = cur.viewing || core.draftVersion(cur.latest), list = cur.versions || [], isLatest = !cur.viewing;
+      var older = list.filter(function (v) { return !v.latest; });
+      st.opener = document.activeElement;
+      var bg = document.createElement('div');
+      bg.className = 'hsp-modal-bg';
+      bg.innerHTML =
+        '<div class="hsp-modal narrow" role="dialog" aria-modal="true" aria-labelledby="hsp-dt">' +
+        '<h3 id="hsp-dt">Delete a saved version</h3>' +
+        '<p>The draft for ' + esc(cur.label) + ' has ' + list.length + ' saved versions. You have version ' + n + ' open.</p>' +
+        '<label class="hsp-opt"><input type="radio" name="hsp-del" value="one" checked><span><b>This version (version ' + n + ')</b>' +
+        '<span class="muted">The other versions stay.' + (isLatest && older.length ? ' Version ' + older[0].version + ' becomes the latest.' : '') + '</span></span></label>' +
+        '<label class="hsp-opt"><input type="radio" name="hsp-del" value="all"><span><b>All ' + list.length + ' versions</b>' +
+        '<span class="muted">The draft is deleted for every user, and the rules follow the map again.</span></span></label>' +
+        (cur.dirty ? '<p class="muted">Your unsaved changes are dropped.</p>' : '') +
+        '<div class="hsp-btns end"><button class="hsp-btn" data-m="cancel">Cancel</button><button class="hsp-btn primary" data-m="delete">Delete</button></div>' +
+        '</div>';
+      showModal(bg);
+      bg.addEventListener('click', function (ev) {
+        var b = ev.target.closest('[data-m]');
+        if (!b) return;
+        var m = b.getAttribute('data-m');
+        if (m === 'cancel') { closeEditor(); return; }
+        if (m !== 'delete') return;
+        var all = bg.querySelector('input[name="hsp-del"][value="all"]').checked;
+        closeEditor();
+        if (st.cur !== cur) return;
+        if (all) deleteAll(cur); else deleteOne(cur, n);
+      });
+      bg.querySelector('input[name="hsp-del"][value="one"]').focus();
     }
 
     function rebuild() {
@@ -425,6 +686,9 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
       var p = st.cur.policy, i = id ? ruleIndex(id) : -1;
       switch (act) {
         case 'save': save(); return;
+        case 'savenew': saveAsNew(); return;
+        case 'open-replay': if (opts.openReplay) opts.openReplay(); return;
+        case 'replay-again': if (opts.replayAgain) opts.replayAgain(); return;
         case 'discard': discard(); return;
         case 'rebuild': rebuild(); return;
         case 'view': st.view = t.getAttribute('data-v'); break;
@@ -508,6 +772,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
       var t = ev.target;
       if (!st.cur || !st.cur.policy) return;
       var p = st.cur.policy, f = t.getAttribute('data-f');
+      if (f === 'version') { openVersion(st.cur, +t.value); return; }
       if (f === 'name') { p.name = t.value.trim(); markDirty(); }
       else if (f === 'namespace') { p.namespace = t.value.trim(); markDirty(); }
       else if (f === 'labels') { p.labels = core.parseLabelsText(t.value).labels; markDirty(); }
@@ -679,7 +944,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         return name + (r.status === 'new' ? ' (new)' : r.status === 'clash' ? ' (name in use)' : r.kind === 'unknown' ? ' (not in the NOG lookup)' : '');
       }
       var rules = p.rules.map(function (r, i) {
-        var ev = r.evidence, evidence = ['Added by hand'];
+        var ev = r.evidence, evidence = [originText(r)];
         if (ev) {
           evidence = [(ev.flows ? num(ev.flows) + ' flow' + (ev.flows === 1 ? '' : 's') : 'Policy log only') + ' \u00b7 ' + plural(ev.pairs, 'host pair'),
             ev.policies.length ? 'Matched: ' + ev.policies.map(function (x) { return x.name + (x.verdict === 'deny' ? ' (deny)' : ''); }).join(', ') : 'No policy log'];
@@ -814,8 +1079,8 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
 
     // kind: proposed (to create), known (in the NOG lookup, or a proposed NOG created since), unknown.
     // status, for a proposed NOG: new, created (in the lookup with the same hosts) or clash (in it with others).
-    function refInfo(name) {
-      var p = st.cur.policy, idx = refIndex();
+    function refInfo(name, pol) {
+      var p = pol || st.cur.policy, idx = refIndex();
       for (var i = 0; i < p.nogs.length; i++) {
         if (p.nogs[i].name !== name) continue;
         var status = core.nogStatus(p.nogs[i], idx);
@@ -850,9 +1115,13 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         '<span class="hsp-printonly">' + labels.slice(1).map(function (l) { return '<span class="hsp-port">' + esc(l) + '</span>'; }).join('') + '</span>';
     }
 
+    // Where a rule without flow evidence came from.
+    function originText(r) {
+      return r.origin === 'replay' ? 'Added from a replay' : r.origin === 'import' ? 'From an imported file' : 'Added by hand';
+    }
     function evidenceCell(r) {
       var ev = r.evidence;
-      if (!ev) return '<span class="muted">Added by hand</span>';
+      if (!ev) return '<span class="muted">' + originText(r) + '</span>';
       var top = ev.flows ? num(ev.flows) + ' flow' + (ev.flows === 1 ? '' : 's') : 'Policy log only';
       top += ' · ' + ev.pairs + ' host pair' + (ev.pairs === 1 ? '' : 's');
       var pol = ev.policies.length ? 'Matched: ' + ev.policies.map(function (x) { return x.name + (x.verdict === 'deny' ? ' (deny)' : ''); }).join(', ') : 'No policy log';
@@ -895,6 +1164,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
           '<td class="c-ref">' + r.destinations.map(chip).join('') + '</td>' +
           '<td class="c-ports">' + portsCell(r) + '</td>' +
           '<td class="c-ev">' + evidenceCell(r) + '</td>' +
+          (st.rp ? '<td class="c-rp">' + replayCell(r) + '</td>' : '') +
           '<td class="c-chk">' + checksCell(r) + '</td>' +
           '<td class="c-act">' +
           '<button class="hsp-icon" data-act="up" data-id="' + id + '" title="Move up"' + (i === 0 ? ' disabled' : '') + '>' + I.up + '</button>' +
@@ -923,6 +1193,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
             '<td class="c-ref">' + r.destinations.map(chip).join('') + '</td>' +
             '<td class="c-ports">' + label + '</td>' +
             '<td class="c-ev">' + (k === 0 ? evidenceCell(r) : '') + '</td>' +
+            (st.rp ? '<td class="c-rp">' + (k === 0 ? replayCell(r) : '') + '</td>' : '') +
             '<td class="c-chk">' + (k === 0 ? checksCell(r) : '') + '</td>' +
             '<td class="c-act">' +
             '<button class="hsp-icon" data-act="edit" data-id="' + id + '" title="Edit rule">' + I.edit + '</button>' +
@@ -1005,9 +1276,19 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
 
     function draftState(cur) {
       var parts = [];
-      if (cur.record) {
-        parts.push((cur.dirty ? 'Unsaved changes. ' : 'Saved draft. ') + 'Last saved ' + fmtEpoch(cur.record.updated_at) +
-          (cur.record.updated_by ? ' by ' + cur.record.updated_by : '') + '.');
+      var by = cur.record && cur.record.updated_by ? ' by ' + cur.record.updated_by : '';
+      if (cur.viewing) {
+        var next = core.topVersion(cur.latest) + 1;
+        parts.push(cur.dirty
+          ? 'Unsaved changes to version ' + cur.viewing + ', which is read-only. Save as new version keeps them as version ' + next + ', the latest.'
+          : 'Version ' + cur.viewing + ', read-only. The latest is version ' + core.draftVersion(cur.latest) + '. Saved ' + fmtEpoch(cur.record.updated_at) + by +
+            '. Save as new version makes it version ' + next + ', the latest.');
+      } else if (cur.record) {
+        var n = core.draftVersion(cur.record);
+        parts.push(cur.dirty
+          ? 'Unsaved changes. Version ' + n + ' was last saved ' + fmtEpoch(cur.record.updated_at) + by + '.'
+          : 'Saved draft, version ' + n + '. Last saved ' + fmtEpoch(cur.record.updated_at) + by + '.');
+        if (cur.versionsError) parts.push(cur.versionsError);
       } else {
         parts.push(cur.dirty ? 'Unsaved changes, not saved yet.' : 'Not saved. The rules follow the map data until you edit or save them.');
       }
@@ -1018,6 +1299,18 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         });
       if (others.length) parts.push('Also unsaved: ' + others.join(', ') + '.');
       return parts.join(' ');
+    }
+
+    // The saved versions, newest first. Shown once the draft is saved.
+    function versionPicker(cur) {
+      var list = cur.versions || [];
+      if (!list.length) return '';
+      var on = cur.viewing || list[0].version;
+      return '<label class="hsp-ver">Version <select class="hsp-in" data-f="version" aria-label="Saved version of this draft">' +
+        list.map(function (v) {
+          return '<option value="' + v.version + '"' + (v.version === on ? ' selected' : '') + '>' + v.version + (v.latest ? ' (latest)' : '') +
+            ' \u00b7 ' + esc(fmtEpoch(v.updated_at)) + (v.updated_by ? ' \u00b7 ' + esc(v.updated_by) : '') + '</option>';
+        }).join('') + '</select></label>';
     }
 
     function render() {
@@ -1039,10 +1332,20 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
     function draw(cur) {
       var p = cur.policy, ctx = st.ctx;
       st.checks = core.validate(p, { nogIndex: refIndex(), truncated: !!(p.source && p.source.truncated) });
+      var rp = st.rp = lastReplay(cur), rc = rp ? 1 : 0;
+      if (rp) {
+        var unused = replayUnused(p, rp);
+        if (unused.length) {
+          st.checks.issues.push({ level: 'info', rule: null, code: 'replay', text: 'Replay: ' + core.shortList(unused.map(function (n) { return 'rule ' + n; }), 6) +
+            ' matched no flows from ' + (rp.rec.range || 'the replayed time range') + '. Check whether ' +
+            (unused.length === 1 ? 'it is' : 'they are') + ' still needed.' });
+          st.checks.counts.info++;
+        }
+      }
       st.uncov = (cur.record || cur.dirty) && st.derived ? core.uncovered(p, st.derived, { nogIndex: refIndex() }) : [];
       var fk = focusKey();
 
-      var banners = '';
+      var banners = rp ? replayStrip(cur, rp) : '';
       if (cur.kvError) banners += '<div class="hsp-banner err">' + esc(cur.kvError) + '</div>';
       if (st.collection === 'missing') {
         banners += '<div class="hsp-banner err">The KV store collection ' + COLLECTION + ' does not exist, so drafts cannot be opened or saved. ' +
@@ -1082,12 +1385,18 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         '<button class="' + (st.view === 'ungrouped' ? 'on' : '') + '" data-act="view" data-v="ungrouped" aria-pressed="' + (st.view === 'ungrouped') + '">Ungrouped</button></span>' +
         '<label class="hsp-chk"><input type="checkbox" data-f="denied"' + (p.includeDenied ? ' checked' : '') + '> Include denied flows</label>' +
         '<span class="hsp-grow"></span>' +
-        '<button class="hsp-btn primary" data-act="save"' + (st.saving ? ' disabled' : '') + '>' + (st.saving ? 'Saving...' : 'Save draft') + '</button>' +
+        versionPicker(cur) +
+        '<button class="hsp-btn primary" data-act="save"' + (st.saving || cur.viewing ? ' disabled' : '') +
+        (cur.viewing ? ' title="Older versions are read-only. Save as new version keeps your changes as the latest version."' : '') + '>' +
+        (st.saving ? 'Saving...' : 'Save draft') + '</button>' +
+        (cur.latest ? '<button class="hsp-btn' + (cur.viewing ? ' primary' : '') + '" data-act="savenew"' + (st.saving ? ' disabled' : '') +
+          ' title="Keep the saved versions as they are and save this draft as the next version">Save as new version</button>' : '') +
         '<button class="hsp-btn" data-act="dl-yaml" data-where="bar" title="Download the policy as YAML (more formats under Export)">Download YAML</button>' +
         '<button class="hsp-btn" data-act="pdf" title="Download one PDF with the map and this policy">PDF report</button>' +
         '<button class="hsp-btn" data-act="rebuild">Rebuild from map</button>' +
-        '<button class="hsp-btn" data-act="discard"' + (!cur.record && !cur.dirty ? ' disabled' : '') + '>' +
-        (cur.record ? 'Delete draft' : 'Discard changes') + '</button>' +
+        '<button class="hsp-btn" data-act="discard"' + (!cur.latest && !cur.dirty ? ' disabled' : '') +
+        (cur.latest ? ' title="Delete the version you have open' + ((cur.versions || []).length > 1 ? ', or every version' : '') + '"' : '') + '>' +
+        (!cur.latest ? 'Discard changes' : (cur.versions || []).length > 1 ? 'Delete\u2026' : 'Delete draft') + '</button>' +
         '</div>' +
         '<div class="hsp-state"><span>' + esc(draftState(cur)) + '</span> <span class="muted">' +
         (p.kind === 'scope' ? 'Policy for every dependency in ' + esc(cur.label.replace(/, (source|destination) .*$/, '')) + '. ' : '') +
@@ -1103,15 +1412,15 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         '<div class="hsp-tablewrap"><table class="hsp-table hsp-rules"><thead><tr>' +
         '<th class="c-sel">' + (st.view === 'grouped' ? '<input type="checkbox" data-f="selall" aria-label="Select all rules">' : '') + '</th>' +
         '<th class="c-num">#</th><th class="c-on">On</th><th>Action</th><th>Consumer</th><th>Provider</th><th>Protocols and ports</th>' +
-        '<th>Evidence</th><th>Checks</th><th class="c-act">Actions</th></tr></thead><tbody>' +
+        '<th>Evidence</th>' + (rc ? '<th>Last replay</th>' : '') + '<th>Checks</th><th class="c-act">Actions</th></tr></thead><tbody>' +
         (p.rules.length ? (st.view === 'grouped' ? rowsGrouped(p) : rowsUngrouped(p)) :
-          '<tr><td colspan="10" class="hsp-empty">No rules. The map has no dependencies for this ' + (p.kind === 'scope' ? 'VRF and these prefixes' : 'application') +
+          '<tr><td colspan="' + (10 + rc) + '" class="hsp-empty">No rules. The map has no dependencies for this ' + (p.kind === 'scope' ? 'VRF and these prefixes' : 'application') +
           ' in the time range, or they were all removed.</td></tr>') +
         '</tbody><tfoot><tr class="hsp-catchall" title="Hypershield denies traffic that matches no rule. This default rule cannot be removed, so the file has no catch-all rule (guide p.187).">' +
         '<td class="c-sel"></td><td class="c-num"></td><td class="c-on"></td><td><span class="hsp-pill deny">Deny</span></td>' +
         '<td class="c-ref"><span class="muted">Any</span></td><td class="c-ref"><span class="muted">Any</span></td>' +
         '<td class="c-ports"><span class="hsp-port all">All traffic</span></td>' +
-        '<td colspan="2" class="muted">Catch-all: the Hypershield default. Traffic that matches no rule is denied. Not written to the file.</td>' +
+        '<td colspan="' + (2 + rc) + '" class="muted">Catch-all: the Hypershield default. Traffic that matches no rule is denied. Not written to the file.</td>' +
         '<td class="c-act"></td></tr></tfoot></table></div>' +
         '<div class="hsp-btns"><button class="hsp-btn" data-act="add">Add rule</button>' +
         (st.view === 'grouped' ? '<button class="hsp-btn" data-act="delsel"' + (nsel ? '' : ' disabled') + '>' + (nsel ? 'Delete selected (' + nsel + ')' : 'Delete selected') + '</button>' : '') +
@@ -1140,9 +1449,29 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
 
     // ---------- rule editor ----------
 
+    // The policy the rule editor works on: the Policy tab's draft, or a policy the Replay tab reviews.
+    function edPolicy() { return st.edTarget ? st.edTarget.policy : st.cur.policy; }
+    function edRule(id) {
+      var list = edPolicy().rules;
+      for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+      return null;
+    }
+    function edRuleIndex(id) {
+      var list = edPolicy().rules;
+      for (var i = 0; i < list.length; i++) if (list[i].id === id) return i;
+      return -1;
+    }
+    // A proposed NOG the Replay tab offers with a new rule (a host outside any NOG): added when the rule is saved.
+    function edNewNog(name) {
+      var l = (st.edit && st.edit.newNogs) || [];
+      for (var i = 0; i < l.length; i++) if (l[i].name === name) return l[i];
+      return null;
+    }
+    function edRefKind(name) { return edNewNog(name) ? 'proposed' : refInfo(name, edPolicy()).kind; }
+
     // "Whole application" in the rule editor; a VRF policy has no application, so it has no such button.
     function wholeBtn(side) {
-      if (st.cur.policy.kind === 'scope') return '';
+      if (edPolicy().kind === 'scope' || !st.ctx || !st.ctx.app || st.ctx.app === ALL) return '';
       return '<button class="hsp-btn small" data-m="whole" data-side="' + side + '" title="Add every NOG of ' + esc(st.ctx.app) + '">Whole application</button>';
     }
 
@@ -1153,7 +1482,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
           if (x[2] === 'nog' && x[3] === ctx.app && !seen[x[1]]) { seen[x[1]] = 1; out.push(x[1]); }
         });
       });
-      st.cur.policy.nogs.forEach(function (g) {
+      edPolicy().nogs.forEach(function (g) {
         if (g.category === 'member' && !seen[g.name]) { seen[g.name] = 1; out.push(g.name); }
       });
       return out.sort(function (a, b) { return core.tierOrder(a, ctx.appMap) - core.tierOrder(b, ctx.appMap) || a.localeCompare(b); });
@@ -1161,27 +1490,33 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
 
     function knownNames() {
       var seen = dict(), out = [];
-      st.nog.names.concat(st.cur.policy.nogs.map(function (g) { return g.name; })).forEach(function (n) {
+      st.nog.names.concat(edPolicy().nogs.map(function (g) { return g.name; }),
+        ((st.edit && st.edit.newNogs) || []).map(function (g) { return g.name; })).forEach(function (n) {
         if (!seen[n]) { seen[n] = 1; out.push(n); }
       });
       return out.sort();
     }
 
-    function openEditor(id) {
+    // id: the rule to edit, or none for a new rule. pre (a new rule from the Replay tab): { action, sources,
+    // destinations, ports, origin, newNogs: proposed NOGs it may use }.
+    function openEditor(id, pre) {
       if (st.modal) {
         var first = st.modal.querySelector('#hsp-e-action');
         if (first) first.focus();
         return;
       }
-      var r = id ? rule(id) : null;
-      if (id && !r) return;
+      var r = id ? edRule(id) : null;
+      if (id && !r) { st.edTarget = null; return; }
+      pre = r ? null : pre || null;
       st.opener = document.activeElement;
       st.edit = {
         id: id, isNew: !r,
-        sources: r ? r.sources.slice() : [], destinations: r ? r.destinations.slice() : [],
-        auto: r ? !!r.autoDescription : true, descTouched: false
+        sources: r ? r.sources.slice() : pre ? (pre.sources || []).slice() : [],
+        destinations: r ? r.destinations.slice() : pre ? (pre.destinations || []).slice() : [],
+        auto: r ? !!r.autoDescription : true, descTouched: false,
+        origin: pre && pre.origin ? pre.origin : 'manual', newNogs: pre && pre.newNogs ? clone(pre.newNogs) : []
       };
-      var number = r ? ruleIndex(id) + 1 : st.cur.policy.rules.length + 1;
+      var number = r ? edRuleIndex(id) + 1 : edPolicy().rules.length + 1;
       var bg = document.createElement('div');
       bg.className = 'hsp-modal-bg';
       bg.innerHTML =
@@ -1201,18 +1536,12 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         (r ? 'Save rule' : 'Add rule') + '</button></div>' +
         '<datalist id="hsp-nog-list">' + knownNames().map(function (n) { return '<option value="' + esc(n) + '">'; }).join('') + '</datalist>' +
         '</div>';
-      document.body.appendChild(bg);
-      st.modal = bg;
-      // Everything behind the dialog is inert, so neither the mouse nor Tab reaches it.
-      st.inerted = [];
-      Array.prototype.forEach.call(document.body.children, function (el) {
-        if (el !== bg && !el.inert) { el.inert = true; st.inerted.push(el); }
-      });
+      showModal(bg);
       var q = function (s) { return bg.querySelector(s); };
-      q('#hsp-e-action').value = r ? r.action : 'allow';
+      q('#hsp-e-action').value = r ? r.action : pre && pre.action === 'deny' ? 'deny' : 'allow';
       q('#hsp-e-enabled').checked = r ? r.enabled : true;
-      q('#hsp-e-ports').value = r ? core.formatPortsText(r.ports) : '';
-      q('#hsp-e-all').checked = r ? !!r.allTraffic : false;
+      q('#hsp-e-ports').value = r ? core.formatPortsText(r.ports) : pre && pre.ports ? core.formatPortsText(pre.ports) : '';
+      q('#hsp-e-all').checked = r ? !!r.allTraffic : !!(pre && pre.allTraffic);
       q('#hsp-e-desc').value = r ? r.description : '';
       q('#hsp-e-desc').addEventListener('input', function () { st.edit.descTouched = true; });
       renderChips('sources');
@@ -1233,6 +1562,18 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
           renderChips(s2, true);
         }
       });
+      q('#hsp-e-action').focus();
+    }
+
+    // Shows a dialog: everything behind it is inert, so neither the mouse nor Tab reaches it. Escape closes it, and
+    // Tab stays inside.
+    function showModal(bg) {
+      document.body.appendChild(bg);
+      st.modal = bg;
+      st.inerted = [];
+      Array.prototype.forEach.call(document.body.children, function (el) {
+        if (el !== bg && !el.inert) { el.inert = true; st.inerted.push(el); }
+      });
       bg.addEventListener('keydown', function (ev) {
         if (ev.key === 'Escape') { ev.preventDefault(); closeEditor(); return; }
         if (ev.key !== 'Tab') return;
@@ -1244,14 +1585,13 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         if (ev.shiftKey && document.activeElement === a) { ev.preventDefault(); z.focus(); }
         else if (!ev.shiftKey && document.activeElement === z) { ev.preventDefault(); a.focus(); }
       });
-      q('#hsp-e-action').focus();
     }
 
     function renderChips(side, focus) {
       var box = st.modal.querySelector('.hsp-chips[data-side="' + side + '"]');
       var list = st.edit[side];
       box.innerHTML = list.map(function (n, i) {
-        return '<span class="hsp-chip ' + refKind(n) + '">' + I.nog + '<span>' + esc(n) + '</span>' +
+        return '<span class="hsp-chip ' + edRefKind(n) + '">' + I.nog + '<span>' + esc(n) + '</span>' +
           '<button type="button" data-m="rmchip" data-side="' + side + '" data-i="' + i + '" aria-label="Remove ' + esc(n) + '">×</button></span>';
       }).join('') + '<input class="hsp-chipin" list="hsp-nog-list" placeholder="' + (list.length ? 'Add another NOG' : 'Type a NOG name') +
         '" spellcheck="false" aria-label="Add a NOG to the ' + (side === 'sources' ? 'consumer' : 'provider') + '">';
@@ -1276,7 +1616,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
     }
 
     function saveEditor() {
-      var e = st.edit, bg = st.modal, p = st.cur.policy;
+      var e = st.edit, bg = st.modal, p = edPolicy();
       var q = function (s) { return bg.querySelector(s); };
       Array.prototype.forEach.call(bg.querySelectorAll('.hsp-chips'), function (box) {
         var v = box.querySelector('input').value.trim();
@@ -1298,7 +1638,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
         q('.hsp-merr').innerHTML = errs.map(function (x) { return '<div>' + esc(x) + '</div>'; }).join('');
         return;
       }
-      var r = e.isNew ? { id: core.nextId(p.rules, 'r'), origin: 'manual', evidence: null } : rule(e.id);
+      var r = e.isNew ? { id: core.nextId(p.rules, 'r'), origin: e.origin, evidence: null } : edRule(e.id);
       r.action = q('#hsp-e-action').value === 'deny' ? 'deny' : 'allow';
       r.enabled = q('#hsp-e-enabled').checked;
       r.sources = e.sources.slice();
@@ -1309,6 +1649,19 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
       if (!e.descTouched && (e.auto || !desc)) { r.description = autoText; r.autoDescription = true; }
       else { r.description = desc; r.autoDescription = desc === autoText; }
       if (e.isNew) p.rules.push(r);
+      // Proposed NOGs offered with the rule join the policy when the rule uses them.
+      e.newNogs.forEach(function (g) {
+        if (r.sources.concat(r.destinations).indexOf(g.name) < 0 || p.nogs.some(function (x) { return x.name === g.name; })) return;
+        var c = clone(g);
+        c.id = core.nextId(p.nogs, 'n');
+        p.nogs.push(c);
+      });
+      var target = st.edTarget;
+      if (target) {
+        closeEditor();
+        target.onSave(r, unknown);
+        return;
+      }
       st.flashId = r.id;
       markDirty();
       closeEditor();
@@ -1317,6 +1670,7 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
     }
 
     function closeEditor() {
+      st.edTarget = null;
       if (st.modal && st.modal.parentNode) st.modal.parentNode.removeChild(st.modal);
       st.inerted.forEach(function (el) { el.inert = false; });
       st.inerted = [];
@@ -1327,7 +1681,168 @@ define(['./hs_adm_policy_core', './hs_adm_pdf'], function (core, pdf) {
       if (o && o.isConnected && typeof o.focus === 'function') o.focus();
     }
 
+    // ---------- the last replay of the open version (saved by the Replay tab) ----------
+
+    var REPLAYS = 'hs_adm_replays';
+    // The version a replay of cur is saved under: the one open, or 0 when nothing is saved yet.
+    function replayVersion(cur) { return cur.viewing || (cur.latest ? core.draftVersion(cur.latest) : 0); }
+    function replayData(rec) {
+      try { return { rec: rec, totals: JSON.parse(rec.totals || '{}'), rules: JSON.parse(rec.rules || '{}') }; } catch (e) { return null; }
+    }
+    function loadReplay(cur) {
+      var key = 'r.' + cur.key + '~' + replayVersion(cur);
+      cur.replay = { key: key, loading: true, data: null };
+      service.request('storage/collections/data/' + REPLAYS, 'GET', { query: JSON.stringify({ _key: key }), limit: 1, output_mode: 'json' }, {}, undefined, {},
+        function (err, resp) {
+          if (!cur.replay || cur.replay.key !== key) return;
+          var list = resp && resp.data, rec = !err && Array.isArray(list) && list.length ? list[0] : null, data = null;
+          if (rec) data = replayData(rec);
+          cur.replay = { key: key, loading: false, data: data };
+          if (st.visible && st.cur === cur) render();
+        });
+    }
+    // The last replay, when it belongs to the version open now.
+    function lastReplay(cur) {
+      var r = cur.replay;
+      return r && r.data && r.key === 'r.' + cur.key + '~' + replayVersion(cur) ? r.data : null;
+    }
+    // Rules of the open policy that decided no flow in the last replay, as rule numbers.
+    function replayUnused(p, rp) {
+      var out = [];
+      p.rules.forEach(function (r, i) { var x = rp.rules[r.id]; if (r.enabled && x && !x.pairs) out.push(i + 1); });
+      return out;
+    }
+    function replayStrip(cur, rp) {
+      var t = rp.totals, rec = rp.rec, unused = replayUnused(cur.policy, rp);
+      var changed = rec.hash !== core.replayHash(cur.policy);
+      function pairs(c) { return t[c] ? t[c].pairs : 0; }
+      return '<div class="hsp-banner replay"><b>Last replay</b> ' + esc(fmtStamp(rec.ran_at)) + (rec.ran_by ? ' by ' + esc(rec.ran_by) : '') +
+        ', ' + esc(rec.range || '') + ': ' + hostPorts(pairs('would_deny')) + ' would be denied, ' + num(pairs('would_allow')) + ' would be allowed' +
+        (unused.length ? ', ' + plural(unused.length, 'rule') + ' matched no flows' : '') + '.' +
+        (changed ? ' The draft changed after this replay. Replay again to update the counts.' : '') +
+        ' <button class="hsp-btn small" data-act="open-replay">Open Replay tab</button> <button class="hsp-btn small" data-act="replay-again">Replay again</button></div>';
+    }
+    // The replay counts host pairs per port: a pair seen on TCP 80 and 443 counts twice.
+    function hostPorts(n) { return n === 1 ? '1 host pair and port' : num(n) + ' host pairs and ports'; }
+    function replayCell(r) {
+      var rp = st.rp, x = rp && rp.rules[r.id];
+      if (!r.enabled) return '<span class="muted">Off</span>';
+      if (!x) return '<span class="muted">Not replayed yet</span>';
+      if (!x.pairs) return '<span class="hsp-rp none">No flows</span>';
+      var verb = x.action === 'deny' ? 'denied' : 'allowed';
+      // A host pair seen only in DPU policy logs has no flow count.
+      if (!x.flows) return hostPorts(x.pairs) + ' ' + verb + '<br><span class="muted">policy logs only</span>';
+      return num(x.flows) + ' flow' + (x.flows === 1 ? '' : 's') + ' ' + verb + '<br><span class="muted">' + hostPorts(x.pairs) + '</span>';
+    }
+
+    // ---------- for the Replay tab (hs_adm_replay.js) ----------
+
+    // Saved drafts of one kind (import), latest versions only, newest first.
+    function listDrafts(kind, cb) {
+      kvQuery({ kind: kind }, { fields: '_key,draft,version,max_version,name,file,updated_at,updated_by,created_at,created_by', sort: 'updated_at:-1', limit: 1000 },
+        function (err, list) {
+          if (err) { cb(err, []); return; }
+          cb(null, list.filter(function (r) { return String(r._key).indexOf('~') < 0; }));
+        });
+    }
+    // The saved versions of draft key, newest first: [{ version, key, updated_at, updated_by, latest }].
+    function versionsOf(key, cb) {
+      kvFind(key, function (err, latest) {
+        if (err || !latest) { cb(err || null, []); return; }
+        var top = { version: core.draftVersion(latest), key: key, updated_at: latest.updated_at, updated_by: latest.updated_by, latest: true };
+        kvQuery({ draft: key }, { fields: '_key,version,updated_at,updated_by', sort: 'version:-1', limit: 1000 }, function (err2, list) {
+          var out = [top], seen = dict();
+          seen[top.version] = 1;
+          (list || []).forEach(function (r) {
+            var v = core.draftVersion(r);
+            if (r._key === key || seen[v] || r._key !== core.versionKey(key, v)) return;
+            seen[v] = 1;
+            out.push({ version: v, key: r._key, updated_at: r.updated_at, updated_by: r.updated_by, latest: false });
+          });
+          out.sort(function (a, b) { return b.version - a.version; });
+          cb(err2 || null, out);
+        });
+      });
+    }
+    // One saved version (n, or the latest when n is 0): cb(err, rec, policy).
+    function loadVersion(key, n, cb) {
+      kvFind(n ? core.versionKey(key, n) : key, function (err, rec) {
+        if (err || !rec) { cb(err || { message: 'not found', status: 404 }); return; }
+        var pol;
+        try { pol = core.fromDraftDoc(rec.doc); } catch (e) { cb({ message: e.message }); return; }
+        cb(null, rec, pol);
+      });
+    }
+
+    var replayHost = {
+      service: service,
+      user: function () { return st.user; },
+      nogState: function () { return st.nog.state; },
+      nogError: function () { return st.nog.error; },
+      nogIndex: function () { return refIndex(); },
+      collection: function () { return st.collection; },
+      // The Policy tab's draft for the map's inputs, as the tab shows it: { cur } once its rules are built, else
+      // { text } with the reason. open: true opens the VRF policy with All applications, as its button does.
+      draft: function (open) {
+        if (open) openScope();
+        var r = current(true);
+        if (r.ready && !r.cur.kvError) return { cur: r.cur };
+        if (r.ready) return { text: r.cur.kvError };
+        return { text: r.prompt ? 'With All applications, the Policy tab builds a policy for the map\'s VRF and prefixes. Open it to replay it.' : r.text,
+          prompt: !!r.prompt, wait: !r.final && !r.prompt };
+      },
+      // A rule of the Policy tab's draft was changed or added on the Replay tab.
+      changed: function (cur) {
+        cur.dirty = true;
+        if (st.visible && st.cur === cur) render();
+      },
+      editRule: function (target, id) { if (st.modal) return false; st.edTarget = target; openEditor(id); return !!st.modal; },
+      addRule: function (target, pre) { if (st.modal) return false; st.edTarget = target; openEditor(null, pre); return !!st.modal; },
+      // Save as new version for the Policy tab's draft, as its own button does. cb(err, message).
+      saveDraftVersion: function (cur, cb) {
+        if (st.saving) { cb({ message: 'A save is already running' }); return; }
+        st.saving = true;
+        saveVersionFor(cur, function (err, rec, text) {
+          if (err) { saveFailed(err); cb(err); return; }
+          saved(cur, rec, text);
+          cb(null, text);
+        });
+      },
+      // Saves an imported policy, or a new version of one: spec { key, policy }. cb(err, rec, message).
+      saveImport: function (spec, cb) {
+        saveVersionFor({ key: spec.key, kind: 'import', app: '', vrf: '*', scopeKey: '', policy: spec.policy }, cb);
+      },
+      listDrafts: listDrafts,
+      // Names of every saved draft and version, so an import gets a name no saved policy has.
+      listAllNames: function (cb) {
+        kvQuery({}, { fields: '_key,name', limit: 50000 }, function (err, recs) {
+          var seen = dict(), out = [];
+          (recs || []).forEach(function (r) { if (r.name && !seen[r.name]) { seen[r.name] = 1; out.push(r.name); } });
+          cb(err, out);
+        });
+      },
+      versionsOf: versionsOf,
+      loadVersion: loadVersion,
+      errText: errText,
+      fmtEpoch: fmtEpoch,
+      fmtStamp: fmtStamp
+    };
+
     return {
+      replayHost: replayHost,
+      // The Replay tab saved a replay of draft key: the strip and the column show it.
+      // A replay of draft key ended. rec: the summary of a replay of unsaved changes, which is not saved, so the
+      // tab keeps it while the changes are open; without rec, the saved summary is read again.
+      replaySaved: function (key, rec) {
+        Object.keys(st.cache).forEach(function (k) {
+          var cur = st.cache[k];
+          if (cur.key !== key) return;
+          if (!rec) { loadReplay(cur); return; }
+          if (!cur.dirty || rec.hash !== core.replayHash(cur.policy)) return;
+          cur.replay = { key: 'r.' + key + '~' + replayVersion(cur), loading: false, data: replayData(rec) };
+          if (st.visible && st.cur === cur) render();
+        });
+      },
       // While the tab is hidden, the NOG lookup and the draft still load, so Policy YAML on the map works at once.
       update: function () { st.stale = true; if (st.visible) refresh(); else current(false); },
       downloadYaml: downloadYaml,

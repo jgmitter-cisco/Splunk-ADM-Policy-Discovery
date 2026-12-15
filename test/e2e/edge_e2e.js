@@ -170,7 +170,7 @@ async function main() {
     "f.oneshot = [{ match: 'inputlookup hs_nog_members', results: f.oneshot[0].results.concat([" +
     "{ nog: 'invoice-clients', members: ['prod|10.30.1.77/32', 'prod|10.30.1.78/32'], namespaces: 'hypershield' }]) }];",
   async function (page, dash) {
-    await waitText(page, '.hsp-state', /Saved draft\./, 10000);
+    await waitText(page, '.hsp-state', /Saved draft, version 1\./, 10000);
     var chip = await page.$eval('tr[data-rule="r2"] td.c-ref .hsp-chip', function (c) { return c.className + ' ' + c.textContent.trim() + ' | ' + c.title; });
     eq(chip, 'hsp-chip known invoice-clients | invoice-clients: Proposed NOG, now in the NOG lookup with the same hosts', 'chip');
     ok(/invoice-clients is now in the NOG lookup with the same hosts, so it is not in the NOG download\./.test(await text(page, '.hsp-sec')), 'section note');
@@ -179,6 +179,35 @@ async function main() {
     var lines = await page.$eval('.hsp-ovl textarea', function (t) { return t.value; });
     ok(/^invoice-clients,invoice,users$/m.test(lines), 'override line kept for the created NOG');
     eq(await page.$$eval('.hsp-banner.info', function (b) { return b.length; }), 0, 'no dependency reported as not allowed');
+  });
+
+  // A draft saved by 1.2 has no draft or version field: it opens as version 1, and Save as new version keeps it as ~1.
+  var legacy = savedDraft();
+  await scenario('a draft saved before versions opens as version 1 and becomes version 1 of 2',
+    'f.kvSeed = { hs_adm_policy_drafts: [' + JSON.stringify(legacy) + '] };',
+  async function (page) {
+    await waitText(page, '.hsp-state', /Saved draft, version 1\. Last saved /, 10000);
+    eq(await page.$$eval('select[data-f="version"] option', function (o) { return o.length; }), 1, 'one version listed');
+    await page.click('[data-act="savenew"]');
+    await waitText(page, '.hsp-msg', /Saved as version 2\. Version 1 is kept, read-only\./);
+    var recs = (await page.evaluate(function () { return window.__HS_MOCK__.kvDump('hs_adm_policy_drafts'); })) || [];
+    recs.sort(function (a, b) { return a._key < b._key ? -1 : 1; });
+    eq(recs.map(function (r) { return [r._key, r.draft, r.version, r.max_version, r.updated_by]; }),
+      [['p.invoice.prod', 'p.invoice.prod', 2, 2, 'alice'], ['p.invoice.prod~1', 'p.invoice.prod', 1, undefined, 'bob']], 'records');
+    eq(recs[1].doc, legacy.doc, 'version 1 is the 1.2 record unchanged');
+    // Deleting version 2 brings version 1 back as the latest, and then Delete draft removes the only version.
+    await page.click('[data-act="discard"]');
+    await page.click('.hsp-modal [data-m="delete"]');
+    await waitText(page, '.hsp-msg', /Version 2 deleted\. Version 1 is the latest\./);
+    await waitText(page, '.hsp-state', /Saved draft, version 1\. Last saved .* by bob\./);
+    var left = (await page.evaluate(function () { return window.__HS_MOCK__.kvDump('hs_adm_policy_drafts'); })) || [];
+    eq(left.map(function (r) { return [r._key, r.version, r.max_version]; }), [['p.invoice.prod', 1, 2]], 'version 1 is the latest again');
+    eq(left[0].doc, legacy.doc, 'with its own content');
+    await page.click('[data-act="discard"]');
+    await waitText(page, '.hsp-msg', /Draft deleted\. The rules follow the map again\./);
+    eq(((await page.evaluate(function () { return window.__HS_MOCK__.kvDump('hs_adm_policy_drafts'); })) || []).length, 0, 'no records left');
+    eq(Object.keys(recs[1]).filter(function (k) { return k !== '_user'; }).sort(),
+      ['_key', 'app', 'created_at', 'created_by', 'doc', 'draft', 'earliest', 'latest', 'name', 'namespace', 'updated_at', 'updated_by', 'version', 'vrf'], 'fields of version 1');
   });
 
   // backup01 gets a NetBox name with an emoji where the node label is cut, and a control character.

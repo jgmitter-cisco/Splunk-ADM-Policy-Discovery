@@ -24,6 +24,7 @@ The fixture file sets `window.__HS_FIXTURES__ = { tokens, user, earliestIso, lat
 - `searches`: every dispatched search, with the resolved SPL, the times and the fixture index.
 - `kvDump(collection?)`, `kvReset(seed?)`.
 - `kvFail = true`: every KV call fails with 503 `KV Store is disabled`.
+- `kvReadOnly = true` or a list of collection names: writes to those collections fail with 403 and Splunk's `cannot write` message, as for a role without write access. Reads still work.
 - `rerunSearches(id?)`, `isIdle()`, `modules()`.
 
 The KV store lives in localStorage `__hs_mock_kv__`. It is seeded from `kvSeed` only when that key is empty, and it supports `query`, `sort`, `skip`, `limit` and `fields`.
