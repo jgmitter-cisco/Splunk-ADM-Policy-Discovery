@@ -1,5 +1,20 @@
 # Changelog
 
+## hypershield_adm 1.2.1 (build 21), hs-goflow2 1.0.2
+
+### Changed
+
+* The code is Cisco Sample Code under the Cisco Sample Code License, Version 1.1. `LICENSE` is at the root of the repository and in `hypershield_adm/` and `hs-goflow2/`, and all 52 source files carry Cisco's copyright and license header at the top. The repository had no license before.
+* The app's README names the renamed repository, Splunk-ADM-Policy-Discovery, with its URL.
+
+### Tests
+
+* Seven wait conditions in `scope_e2e.js` and `fallback_e2e.js` no longer fail when an element has not rendered yet. One run in six failed that way before.
+
+### Unchanged
+
+Searches, dashboards, scripts and settings work as in 1.2.0. An upgrade from 1.2.0 keeps settings, secrets, lookups and drafts, and the collector can stay on 1.0.1.
+
 ## hypershield_adm 1.2.0 (build 20), hs-goflow2 1.0.1
 
 ### Added

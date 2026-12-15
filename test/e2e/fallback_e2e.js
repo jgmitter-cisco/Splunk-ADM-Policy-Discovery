@@ -1,3 +1,21 @@
+/**
+ * @license
+ * Copyright (c) 2026 Cisco and/or its affiliates.
+ *
+ * This software is licensed to you under the terms of the Cisco Sample
+ * Code License, Version 1.1 (the "License"). You may obtain a copy of the
+ * License at
+ *
+ *                https://developer.cisco.com/docs/licenses
+ *
+ * All use of the material herein must be in accordance with the terms of
+ * the License. All rights not expressly granted by the License are
+ * reserved. Unless required by applicable law or agreed to separately in
+ * writing, software distributed under the License is distributed on an "AS
+ * IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+ * or implied.
+ */
+
 // If the Policy tab's files fail to load, the map must still work and the tab must say what failed.
 'use strict';
 var fs = require('fs');
@@ -17,7 +35,7 @@ fs.readdirSync(SRC).forEach(function (f) { if (f !== 'hs_adm_policy_core.js') fs
     await d.page.waitForSelector('svg.hsadm-svg', { timeout: 15000 });
     out.mapStatus = await d.page.$eval('.hsadm-status', function (e) { return e.textContent; });
     await d.page.click('.hsadm-tab[data-view="policy"]');
-    await d.page.waitForFunction(function () { return /could not load/.test(document.querySelector('.hsadm-policy').textContent); }, null, { timeout: 10000 });
+    await d.page.waitForFunction(function () { return /could not load/.test((document.querySelector('.hsadm-policy') || {}).textContent || ''); }, null, { timeout: 10000 });
     out.policyMessage = await d.page.$eval('.hsadm-policy', function (e) { return e.textContent.trim(); });
     out.pageErrors = d.logs.pageErrors.map(function (e) { return e.message; });
     out.ok = /dependencies/.test(out.mapStatus) && out.pageErrors.length === 0;

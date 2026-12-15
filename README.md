@@ -25,6 +25,7 @@ The Policy tab turns one application's dependencies into an ordered list of allo
 * [Troubleshooting](#troubleshooting)
 * [Objects the app creates](#objects-the-app-creates)
 * [Build and test](#build-and-test)
+* [License](#license)
 * [Sources](#sources)
 
 ## What is in this repository
@@ -33,13 +34,14 @@ The Policy tab turns one application's dependencies into an ordered list of allo
 |---|---|
 | `hypershield_adm/` | The Splunk app: indexes, parsing, the 15-minute edge summary, the map with its Policy tab, the Setup page and the context refresh |
 | `hs-goflow2/` | The IPFIX collector: goflow2 v2.2.7 with the DPU field mapping, as a systemd service or a container, plus `export_nogs.sh` for the CSV context source |
-| `dist/` | Release packages `hypershield_adm-1.2.0.tgz` and `hs-goflow2-1.0.1.tgz`, with `SHA256SUMS`. `build.sh` rebuilds them from the folders above |
+| `dist/` | Release packages `hypershield_adm-1.2.1.tgz` and `hs-goflow2-1.0.2.tgz`, with `SHA256SUMS`. `build.sh` rebuilds them from the folders above |
 | `demo/` | Scripts for a throwaway Splunk on Podman, a demo data loader, test NOGs and an AppInspect runner |
 | `test/` | Unit tests, browser tests and the dashboard test harness. `package.json` holds the npm scripts and the Playwright version for them |
 | `docs/screenshots/` | Screenshots from Splunk 10.6.2.5 |
 | `CHANGELOG.md`, `TESTING.md` | Release notes, and the test report with the AppInspect results |
+| `LICENSE` | The Cisco Sample Code License, Version 1.1. Both package folders carry a copy |
 
-The repository has no license file.
+This is Cisco Sample Code under the Cisco Sample Code License, Version 1.1, which is not an open source license. See [License](#license).
 
 ## How it works
 
@@ -119,10 +121,10 @@ bash load-demo-data.sh
 
 ### Single Splunk server
 
-1. **Install the app.** In Splunk Web go to Apps, Manage Apps, Install app from file, and upload `dist/hypershield_adm-1.2.0.tgz`. Restart Splunk if it asks.
+1. **Install the app.** In Splunk Web go to Apps, Manage Apps, Install app from file, and upload `dist/hypershield_adm-1.2.1.tgz`. Restart Splunk if it asks.
 2. **Install the collector** on the same server:
    ```
-   tar xzf hs-goflow2-1.0.1.tgz && cd hs-goflow2
+   tar xzf hs-goflow2-1.0.2.tgz && cd hs-goflow2
    sudo ./install.sh
    ```
    The script downloads goflow2 v2.2.7 from GitHub and checks its SHA-256. On an air-gapped host, copy the binary in and run `sudo ./install.sh --binary ./goflow2-2.2.7-linux-amd64`. A container works too: `docker compose up -d` in the same folder. `--port` and `--out` change the UDP port (4739) and the output file (`/var/log/goflow2/flows.json`), and a different output file needs the same path in the monitor stanza of the app's `inputs.conf`.
@@ -159,15 +161,19 @@ On a search head cluster, `server.conf` replicates `hs_adm.conf` (the Setup sett
 
 Secrets are stored encrypted in Splunk under `storage/passwords`, realm `hypershield_adm`, and never in the app's files.
 
+### Upgrade from 1.2.0
+
+Upload `hypershield_adm-1.2.1.tgz` with Install app from file and tick Upgrade app. 1.2.1 adds the license file and the license headers, and its README names the new repository. Nothing else changes, so settings, secrets, lookups and drafts stay as they are. The collector can stay on 1.0.1: 1.0.2 differs only in its license file and headers.
+
 ### Upgrade from 1.1.0
 
-Upload `hypershield_adm-1.2.0.tgz` with Install app from file and tick Upgrade app. Settings, secrets, lookups and drafts stay. Two things to check if you changed the app by hand:
+Upload `hypershield_adm-1.2.1.tgz` with Install app from file and tick Upgrade app. Settings, secrets, lookups and drafts stay. Two things to check if you changed the app by hand:
 * `hs_adm_policy_logs` must stay plain search terms, such as `index=hypershield "[FWPOLICY]"`, with no pipe. The map search now starts with it. The Setup page writes it in that form.
 * If your own searches call `` `hs_adm_pairs("prod")` `` after a pipe, drop the pipe: the macro now starts with its search terms, and Splunk adds `search` in front.
 
 ### Upgrade from 1.0.0
 
-1. Upload `hypershield_adm-1.2.0.tgz` with Install app from file and tick Upgrade app.
+1. Upload `hypershield_adm-1.2.1.tgz` with Install app from file and tick Upgrade app.
 2. On the Setup page press Save and refresh now. The refresh adds a namespace column to the NOG lookup. Until it runs, the Policy tab skips its namespace check.
 3. If you use the CSV export, also copy the new `hs-goflow2/export_nogs.sh`, which writes a fourth column, `namespace`. Old files still load.
 
@@ -537,7 +543,7 @@ The SC4S documentation recommends no load balancer between the syslog sources an
 ## Build and test
 
 ```
-./build.sh                                        # dist/hypershield_adm-<version>.tgz, dist/hs-goflow2-1.0.1.tgz, SHA256SUMS
+./build.sh                                        # dist/hypershield_adm-<version>.tgz, dist/hs-goflow2-1.0.2.tgz, SHA256SUMS
 node --test test/unit/core.test.js                # policy logic
 node --test test/unit/pdf.test.js                 # the PDF writer, read back with qpdf and poppler
 python3 -I -B test/unit/test_refresh.py           # context refresh
@@ -552,6 +558,19 @@ node test/e2e/scope_e2e.js                        # prefix inputs, Submit, row l
 
 The tests need Node 18 or later and Python 3 with PyYAML and jsonschema, and the PDF tests need qpdf and poppler's `pdfinfo`, `pdftotext` and `pdfimages`. The browser tests also need Playwright with Chromium (`npm install`, then `npx playwright install chromium`) and poppler's `pdfinfo` and `pdftotext`. `npm test` runs the unit tests and `npm run test:browser` the browser tests. These run the dashboard in a harness that imitates Splunk Web's dashboard JavaScript (see `test/harness/README.md`), and write screenshots, downloads and PDFs to `test/out/`. [TESTING.md](TESTING.md) has the results, including the live run on Splunk 10.6.2.5 and AppInspect.
 
+## License
+
+Copyright (c) 2026 Cisco and/or its affiliates.
+
+This is Cisco Sample Code, licensed under the [Cisco Sample Code License, Version 1.1](https://developer.cisco.com/docs/licenses). The full text is in [LICENSE](LICENSE), and `hypershield_adm/` and `hs-goflow2/` each carry a copy, so a downloaded package has its license with it. Every source file carries Cisco's copyright and license header at the top.
+
+It is not an open source license. A short summary, where the license text decides:
+* You may copy, modify and redistribute the code solely for use with Cisco products and services, and not on its own or to replicate or compete with a Cisco product or service.
+* Cisco keeps ownership of the code.
+* Cisco TAC does not support it, and it is not tested for quality or performance.
+
+goflow2, which `hs-goflow2/install.sh` downloads and the container option pulls as an image, is a separate project under the BSD 3-Clause License and is not part of this repository.
+
 ## Sources
 
 * Cisco Hypershield 10.0 user guide: [HTML](https://www.cisco.com/c/dam/en/us/td/docs/security/hypershield/v10-0-0/user-documentation/hypershield.html) and [PDF](https://www.cisco.com/c/dam/en/us/td/docs/security/hypershield/v10-0-0/user-documentation/hypershield.pdf). Pages used: Logging and observability, Manage telemetry destinations, Manage logging groups, VRF management traffic, Security policies (Evaluation and rule order), Manage security policies, Manage network objects, and the capacity and glossary pages cited by page number.
@@ -564,4 +583,5 @@ The tests need Node 18 or later and Python 3 with PyYAML and jsonschema, and the
 * Splunk Community: [Note about how HEC events are parsed based on the endpoint](https://community.splunk.com/t5/Getting-Data-In/Note-about-how-HEC-events-are-parsed-based-on-the-Endpoint/m-p/762318), on the raw and event endpoints.
 * Splunk Connect for Syslog: [Podman and systemd setup](https://splunk-connect-for-syslog.readthedocs.io/en/main/gettingstarted/podman-systemd-general/) and [Getting started](https://splunk.github.io/splunk-connect-for-syslog/2.29.0/gettingstarted) (version 2.29 documentation), for the architecture and load-balancing advice.
 * Podman: [Podman 5.6 Released: Rosetta Status Update](https://blog.podman.io/2025/08/podman-5-6-released-rosetta-status-update/) and [Troubleshooting Podman on macOS](https://podman-desktop.io/docs/troubleshooting/troubleshooting-podman-on-macos).
-* GitHub Docs: [Licensing a repository](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/licensing-a-repository).
+* Cisco: [Cisco Sample Code License](https://developer.cisco.com/docs/licenses), and Cisco's [CiscoSE/cisco-sample-code](https://github.com/CiscoSE/cisco-sample-code) repository, whose version 1.1 files are the source of `LICENSE` and the file headers.
+* goflow2's license: [pkg.go.dev](https://pkg.go.dev/github.com/netsampler/goflow2) lists it as BSD-3-Clause.

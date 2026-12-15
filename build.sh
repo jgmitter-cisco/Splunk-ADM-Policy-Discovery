@@ -1,5 +1,20 @@
 #!/usr/bin/env bash
-# Builds dist/hypershield_adm-<version>.tgz and dist/hs-goflow2-1.0.1.tgz from the folders in this repository,
+# Copyright (c) 2026 Cisco and/or its affiliates.
+#
+# This software is licensed to you under the terms of the Cisco Sample
+# Code License, Version 1.1 (the "License"). You may obtain a copy of the
+# License at
+#
+#                https://developer.cisco.com/docs/licenses
+#
+# All use of the material herein must be in accordance with the terms of
+# the License. All rights not expressly granted by the License are
+# reserved. Unless required by applicable law or agreed to separately in
+# writing, software distributed under the License is distributed on an "AS
+# IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+# or implied.
+
+# Builds dist/hypershield_adm-<version>.tgz and dist/hs-goflow2-1.0.2.tgz from the folders in this repository,
 # and writes dist/SHA256SUMS. The app version comes from hypershield_adm/default/app.conf.
 # Plain ustar archives: owner 0:0, fixed mtime, sorted names, no extended attributes, gzip without a timestamp.
 # Needs GNU tar: on macOS install it with "brew install gnu-tar", and the script uses gtar.
@@ -14,7 +29,7 @@ if command -v sha256sum >/dev/null 2>&1; then SHA() { sha256sum "$@"; }; else SH
 VERS=$(sed -n 's/^version *= *//p' hypershield_adm/default/app.conf | sort -u)
 [ "$(printf '%s\n' "$VERS" | wc -l | tr -d ' ')" -eq 1 ] || { echo "app.conf versions differ: $VERS" >&2; exit 1; }
 APP_VER=$VERS
-COL_VER=1.0.1
+COL_VER=1.0.2
 mkdir -p dist
 find hypershield_adm hs-goflow2 \( -name '__pycache__' -o -name '*.pyc' -o -name '.DS_Store' -o -name '._*' \) -prune -exec rm -rf {} +
 find hypershield_adm hs-goflow2 -type d -exec chmod 755 {} +

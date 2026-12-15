@@ -1,7 +1,8 @@
 {
   "name": "splunk-adm-policy-discovery",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
+  "license": "SEE LICENSE IN LICENSE",
   "description": "Hypershield ADM for Splunk: tests for the app's dashboard scripts. The Splunk app itself has no Node dependencies.",
   "scripts": {
     "build": "./build.sh",

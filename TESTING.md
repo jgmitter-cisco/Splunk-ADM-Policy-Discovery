@@ -1,12 +1,12 @@
-# Test report for hypershield_adm 1.2.0 (build 20)
+# Test report for hypershield_adm 1.2.1 (build 21)
 
-1.2.0 was tested on 2026-12-14, and 1.1.0 on 2026-12-04, in three places:
+1.2.1 was tested on 2026-12-15, 1.2.0 on 2026-12-14, and 1.1.0 on 2026-12-04, in three places:
 
 | Where | What ran | Result |
 |---|---|---|
 | Linux workspace, headless Chromium | Unit tests and browser tests of the map, the prefix inputs and the Policy tab in a harness that imitates Splunk Web | All pass |
-| Splunk Enterprise 10.6.2.5 in a container on an Apple Silicon Mac | 1.2.0: the prefix inputs, the search macros, a crafted VRF link, time ranges up to 45 days, 65,000 policy-log flows, a backfill of the summary, the Submit button and Enter, the searching banner, the row limit up to 50,000, grouped hosts, the drawing limit, the policy for a VRF and its prefixes, the Policy tab and the PDF report. 1.1.0: install, upgrade from 1.0.0, Setup, context refresh, map, Policy tab, drafts, downloads, a read-only user | All pass, after the fixes listed below |
-| Splunk AppInspect 4.4.0 (1.0.0, 1.1.0) and 4.4.1 (1.2.0), precert mode | Tags cloud, private_victoria and private_classic | No failures for 1.1.0 and 1.2.0. See [AppInspect](#appinspect) |
+| Splunk Enterprise 10.6.2.5 in a container on an Apple Silicon Mac | 1.2.1: the upgrade from 1.2.0, the map, the Policy tab, Setup, and how Splunk reads the files with their license headers. 1.2.0: the prefix inputs, the search macros, a crafted VRF link, time ranges up to 45 days, 65,000 policy-log flows, a backfill of the summary, the Submit button and Enter, the searching banner, the row limit up to 50,000, grouped hosts, the drawing limit, the policy for a VRF and its prefixes, the Policy tab and the PDF report. 1.1.0: install, upgrade from 1.0.0, Setup, context refresh, map, Policy tab, drafts, downloads, a read-only user | All pass, after the fixes listed below |
+| Splunk AppInspect 4.4.0 (1.0.0, 1.1.0) and 4.4.1 (1.2.0, 1.2.1), precert mode | Tags cloud, private_victoria and private_classic | No failures for 1.1.0, 1.2.0 and 1.2.1. See [AppInspect](#appinspect) |
 
 No Hypershield deployment was available, so the Hypershield side (telemetry export, the REST API, policy upload) was not tested. See [Not tested](#not-tested).
 
@@ -105,6 +105,22 @@ The browser test loads modules the way stock require.js does, and ends with zero
 
 Splunk Enterprise 10.6.2.5, from the `splunk/splunk:latest` image, ran in Podman on an Apple Silicon Mac, under emulation because the image is x86-64 only. Pages were opened in the browser built into the Claude desktop app. Data: the Invoice demo from `demo/`.
 
+### 1.2.1
+
+1.2.1 adds `LICENSE` files and a 14-line Cisco copyright and license header at the top of each source file, including the `.conf` files, `default.meta` and the dashboard XML, where it comes before the root element. These checks look for anything the headers could break.
+
+| Check | Result |
+|---|---|
+| Upgrade from 1.2.0 build 20 through REST (`POST /services/apps/local`, `update=true`) | HTTP 200 in 2.5 seconds, version 1.2.1 build 21, no restart needed |
+| Dashboards that start with the header comment | `hs_adm_map` and `hs_adm_setup` report `rootNode` `form` and `isDashboard` true. The nav lists the same three views |
+| Static files | Served from `/en-US/static/@b07ce3b48d58-21/app/hypershield_adm/`, with the header |
+| ADM Map, VRF `prod`, `-30d@d` to now | 14 nodes and 18 dependencies. 1.2.0 drew the same 14 nodes |
+| Application `invoice`, Policy tab | 12 nodes and 17 dependencies. The saved draft opens: 13 rules to export, 0 errors, 3 warnings, 2 notes |
+| Setup page | All four sections, 17 inputs and both Save buttons. The settings, the policy-log macro and the stored secrets load with HTTP 200 |
+| `.conf` files and `default.meta` with the header | Splunk reads every stanza: 2 in props, 4 in transforms, 2 in indexes, 2 in inputs, 1 each in collections, server and hs_adm, and 8 macros. Permissions are unchanged: read for everyone, write for admin and sc_admin |
+| Edge summary search | Scheduled at minutes 1, 16, 31 and 46, enabled |
+| Errors | None from the app. The page's only 404 is Splunk Web's own request for `conf-limits/structured_data_service` |
+
 ### 1.2.0
 
 Builds 15 and 16 were installed over 1.1.0 build 14 through REST (`POST /services/apps/local`, `update=true`), without a restart. Besides the Invoice demo in VRF `prod`, the test wrote synthetic data on the container:
@@ -198,7 +214,7 @@ Screenshots from this run are in `docs/screenshots/`: the 1.0.0 map, the 1.1.0 m
 
 ## AppInspect
 
-Splunk AppInspect 4.4.0, and 4.4.1 for 1.2.0, `--mode precert`, run with `demo/appinspect.sh` on the Mac.
+Splunk AppInspect 4.4.0, and 4.4.1 for 1.2.0 and 1.2.1, `--mode precert`, run with `demo/appinspect.sh` on the Mac.
 
 | Package | Tag | Failures | Errors | Warnings | Skipped | Passed |
 |---|---|---|---|---|---|---|
@@ -217,8 +233,11 @@ Splunk AppInspect 4.4.0, and 4.4.1 for 1.2.0, `--mode precert`, run with `demo/a
 | 1.2.0, build 20 | cloud | 0 | 0 | 5 | 1 | 136 |
 | 1.2.0, build 20 | private_victoria | 0 | 0 | 5 | 1 | 135 |
 | 1.2.0, build 20 | private_classic | 0 | 0 | 5 | 1 | 136 |
+| 1.2.1, build 21 | cloud | 0 | 0 | 5 | 1 | 136 |
+| 1.2.1, build 21 | private_victoria | 0 | 0 | 5 | 1 | 135 |
+| 1.2.1, build 21 | private_classic | 0 | 0 | 5 | 1 | 136 |
 
-The 1.0.0 failure is `check_scripted_inputs_python_required`: the scripted input did not set `python.required`. Build 13 added `hs_adm_pdf.js`, and no check flags it. Build 14 gives the same result. Build 20 of 1.2.0, the release in `dist/` (SHA-256 `96d5751802d93fa650b383012c4e12bf5164c7447eb50106f160bff1c4c2db28`), was checked on 2026-12-14 with AppInspect 4.4.1, and reports no failures, errors or future failures.
+The 1.0.0 failure is `check_scripted_inputs_python_required`: the scripted input did not set `python.required`. Build 13 added `hs_adm_pdf.js`, and no check flags it. Build 14 gives the same result. Build 20 of 1.2.0 (SHA-256 `96d5751802d93fa650b383012c4e12bf5164c7447eb50106f160bff1c4c2db28`) was checked on 2026-12-14, and build 21 of 1.2.1, the release in `dist/` (SHA-256 `84410b84f81076de82b8264d83166b73fbdd05abe1c3c47274db318f174bb16a`), on 2026-12-15, both with AppInspect 4.4.1. Neither reports failures, errors or future failures. 1.2.1 gives the same five warnings and the same skipped check as 1.2.0, so the license headers added none. AppInspect does not flag the developer.cisco.com link in them.
 
 The warnings that remain need no change:
 
@@ -228,7 +247,7 @@ The warnings that remain need no change:
 | `check_for_python_script_existence` | A reminder about Python 2 and 3 compatibility. The script runs on Python 3 only |
 | `check_for_scripted_inputs` | The app has a scripted input. "No action required." |
 | `check_collections_conf` | The app has a collections.conf. "No action required." |
-| `check_hostnames_and_ips` (1.2.0) | "Check that no sensitive hostnames/IPs are stored in the app." It found `10.20.9.0` on line 227 of `hs_adm_policy_core.js`: the example in the error message for a lone `!`, "such as !10.20.9.0/24". It is an example in a message, not an address the app connects to |
+| `check_hostnames_and_ips` (1.2.0 and 1.2.1) | "Check that no sensitive hostnames/IPs are stored in the app." It found `10.20.9.0` in `hs_adm_policy_core.js`, on line 245 in 1.2.1 (line 227 in 1.2.0, which had no license header): the example in the error message for a lone `!`, "such as !10.20.9.0/24". It is an example in a message, not an address the app connects to |
 
 One check is skipped: `check_for_valid_package_id` needs an `app.manifest`, which the app does not have.
 
@@ -255,6 +274,9 @@ The map in the harness, headless Chromium, script time from page open (build 17)
 Painting is the slow part in a real browser: see the drawing times in the live table. Since build 18, hosts outside NOGs are grouped, so the 50,000-host case draws two boxes.
 
 ## Problems found and fixed
+
+Found by the harness tests in build 21:
+* One check in `scope_e2e.js` failed once in six runs, with an error thrown inside the page. Its wait condition read the text of an element that had not rendered yet. Seven wait conditions in `scope_e2e.js` and `fallback_e2e.js` now treat a missing element as "not yet", and the suite passed in both runs since. The app itself was not involved.
 
 Found on Splunk 10.6.2.5 in builds 17 to 19:
 * On `prod` with no prefixes, a pick in the Application list made earlier in another VRF stayed, so "any to any" looked like part of the VRF. The map now opens on All applications and goes back to it after a change of VRF.

@@ -1,3 +1,21 @@
+/**
+ * @license
+ * Copyright (c) 2026 Cisco and/or its affiliates.
+ *
+ * This software is licensed to you under the terms of the Cisco Sample
+ * Code License, Version 1.1 (the "License"). You may obtain a copy of the
+ * License at
+ *
+ *                https://developer.cisco.com/docs/licenses
+ *
+ * All use of the material herein must be in accordance with the terms of
+ * the License. All rights not expressly granted by the License are
+ * reserved. Unless required by applicable law or agreed to separately in
+ * writing, software distributed under the License is distributed on an "AS
+ * IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express
+ * or implied.
+ */
+
 // The Source prefixes, Destination prefixes, Direction and Row limit inputs on ADM Map, in the dashboard harness with
 // the Invoice App fixture: the search text they produce, what the map draws, how a wrong entry or a crafted VRF is
 // stopped before any search, the Submit button, the searching banner, the Application list after a change, and how
@@ -207,9 +225,9 @@ async function main() {
     ok(/^Source prefixes: "10\.20\.0\.0\/33" has a prefix length that does not fit: use \/0 to \/32\. The map searches again/.test(msg), msg);
     eq(await text(page, '.hsadm-status'), 'Not searched', 'status');
     await page.click('.hsadm-btn[data-dl="pdf"]');
-    await page.waitForFunction(function () { return /The map is not searching/.test(document.querySelector('.hsadm-status').textContent); }, null, { timeout: 5000 });
+    await page.waitForFunction(function () { return /The map is not searching/.test((document.querySelector('.hsadm-status') || {}).textContent || ''); }, null, { timeout: 5000 });
     await page.click('.hsadm-tab[data-view="policy"]');
-    await page.waitForFunction(function () { return /The map is not searching: Source prefixes/.test(document.querySelector('.hsadm-policy').textContent); }, null, { timeout: 5000 });
+    await page.waitForFunction(function () { return /The map is not searching: Source prefixes/.test((document.querySelector('.hsadm-policy') || {}).textContent || ''); }, null, { timeout: 5000 });
     await page.click('.hsadm-tab[data-view="map"]');
     await dash.screenshot('scope-02-error', { deviceScaleFactor: 1 });
     return msg.slice(0, 90);
@@ -380,7 +398,7 @@ async function main() {
     var y = await dash.download(function () { return page.click('.hsp-btn[data-act="dl-yaml"]'); });
     ok(/^# Only flows inside the map prefixes: source 10\.20\.0\.0\/16, destination any, both directions\.$/m.test(y.text), 'YAML header');
     await page.click('.hsp-btn[data-act="save"]');
-    await page.waitForFunction(function () { return /Saved draft/.test(document.querySelector('.hsp-state').textContent); }, null, { timeout: 8000 });
+    await page.waitForFunction(function () { return /Saved draft/.test((document.querySelector('.hsp-state') || {}).textContent || ''); }, null, { timeout: 8000 });
     var rec = await page.evaluate(function () { return window.__HS_MOCK__.kvDump('hs_adm_policy_drafts'); });
     var doc = JSON.parse(rec[0].doc);
     eq(doc.source.scope, { from: '10.20.0.0/16', to: '*', dir: 'both', text: 'source 10.20.0.0/16, destination any, both directions' }, 'saved scope');
@@ -432,7 +450,7 @@ async function main() {
     ok(/^# Built by Hypershield ADM [\d.]+ for every dependency on the map in VRF prod, from flows seen /m.test(y.text), 'YAML header');
     ok(/^# Only flows inside the map prefixes: source 10\.20\.0\.0\/16, destination any, both directions\.$/m.test(y.text), 'prefixes in the header');
     await page.click('.hsp-btn[data-act="save"]');
-    await page.waitForFunction(function () { return /Saved draft/.test(document.querySelector('.hsp-state').textContent); }, null, { timeout: 8000 });
+    await page.waitForFunction(function () { return /Saved draft/.test((document.querySelector('.hsp-state') || {}).textContent || ''); }, null, { timeout: 8000 });
     var rec = (await page.evaluate(function () { return window.__HS_MOCK__.kvDump('hs_adm_policy_drafts'); }))
       .filter(function (r) { return r.kind === 'scope'; })[0];
     ok(rec && /^s\.prod\.[0-9a-f]{16}$/.test(rec._key), 'key: ' + (rec && rec._key));
@@ -449,7 +467,7 @@ async function main() {
     await setToken(page, 'prefix_dir', 'both');
     await settle(page);
     await page.waitForSelector('.hsp-prompt [data-act="buildscope"]', { timeout: 8000 });
-    await page.waitForFunction(function () { return /^Open the saved policy/.test(document.querySelector('.hsp-prompt [data-act="buildscope"]').textContent); }, null, { timeout: 8000 });
+    await page.waitForFunction(function () { return /^Open the saved policy/.test((document.querySelector('.hsp-prompt [data-act="buildscope"]') || {}).textContent || ''); }, null, { timeout: 8000 });
     eq(await text(page, '.hsp-prompt [data-act="buildscope"]'), 'Open the saved policy for VRF prod, source 10.20.0.0/16, destination any, both directions', 'button');
     ok(/^Saved .* by alice\./.test(await text(page, '.hsp-prompt p.muted')), 'who saved it');
     await page.click('.hsp-prompt [data-act="buildscope"]');
@@ -561,7 +579,7 @@ async function main() {
   DASH = nocore; seenErrors = 0;
   await check('without the core file a prefix entry stops the map and says why; cleared, the map works', async function () {
     var pg = nocore.page;
-    await pg.waitForFunction(function () { return /need hs_adm_policy_core\.js, which did not load/.test(document.querySelector('.hsadm-canvas').textContent); }, null, { timeout: 15000 });
+    await pg.waitForFunction(function () { return /need hs_adm_policy_core\.js, which did not load/.test((document.querySelector('.hsadm-canvas') || {}).textContent || ''); }, null, { timeout: 15000 });
     await settle(pg);
     eq((await mapSearches(pg)).filter(function (s) { return /hs_adm_pairs/.test(s); }).length, 0, 'no map search');
     await setToken(pg, 'src_prefixes', '');
